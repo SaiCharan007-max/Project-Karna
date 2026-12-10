@@ -18,6 +18,9 @@ export const getUnfinishedFiles = async () => {
         updated_at
       FROM uploads
       WHERE status = 'in_progress'
+        -- Chunked uploads have no single temp file; they are recovered
+        -- by the chunk verification worker instead.
+        AND total_chunks IS NULL
         AND updated_at < NOW() - INTERVAL '1 minute'
       ORDER BY updated_at ASC;
     `,

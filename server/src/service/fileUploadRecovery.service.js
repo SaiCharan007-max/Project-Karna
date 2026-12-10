@@ -25,7 +25,7 @@ const calculateFileHash = async (filePath) => {
   return hash.digest("hex");
 };
 
-const verifyFile = async (filePath, expectedSize, expectedHash) => {
+export const verifyFile = async (filePath, expectedSize, expectedHash) => {
   const stats = await fsp.stat(filePath);
   const calculatedHash = await calculateFileHash(filePath);
 
