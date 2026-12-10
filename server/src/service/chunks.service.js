@@ -5,12 +5,16 @@ import crypto from "node:crypto";
 import { Transform } from "node:stream";
 
 import * as chunkRepository from "../repositories/chunks.repository.js";
-import * as fileRepository from "../repositories/files.repository.js";
+import { chunkVerificationQueue } from "../queues/chunkVerification.queue.js";
 import AppError from "../utils/AppError.js";
 import CHUNK_SIZE from "../constants/chunkSize.js";
+import { VERIFY_CHUNKS_JOB } from "../constants/chunkVerificationJobs.js";
 
 const UUID_PATTERN =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Leases in chunks.repository.js last 2 minutes; renew well before that.
+const LEASE_RENEW_INTERVAL_MS = 30 * 1000;
 
 export const initializeUpload = async (idempotencyKey, metadata) => {
     const {
@@ -97,46 +101,15 @@ export const initializeUpload = async (idempotencyKey, metadata) => {
 };
 
 export const uploadChunk = async (req, fileId, chunkId) => {
-    const fileInfo = await chunkRepository.getFileInfo(fileId);
-
-    if (!fileInfo) {
-        throw new AppError("File not found", 404);
-    }
-
-    if (fileInfo.status === "completed") {
-        throw new AppError("File upload already completed", 409);
-    }
-
-    if (fileInfo.status === "failed") {
-        throw new AppError("File upload has failed", 410);
+    if (!UUID_PATTERN.test(fileId)) {
+        throw new AppError("Invalid upload ID", 400);
     }
 
     const chunkNumber = Number(chunkId);
-    const totalChunks = Number(fileInfo.total_chunks);
-    const chunkSize = Number(fileInfo.chunk_size);
-    const expectedSize = Number(fileInfo.expected_size);
 
-    if (
-        !Number.isInteger(chunkNumber) ||
-        chunkNumber < 0 ||
-        chunkNumber >= totalChunks
-    ) {
+    if (!Number.isInteger(chunkNumber) || chunkNumber < 0) {
         throw new AppError("Invalid chunk number", 400);
     }
-
-    if (
-        !Number.isSafeInteger(chunkSize) ||
-        chunkSize <= 0 ||
-        !Number.isSafeInteger(expectedSize) ||
-        expectedSize < 0
-    ) {
-        throw new AppError("Invalid upload metadata", 500);
-    }
-
-    const expectedChunkSize = Math.min(
-        chunkSize,
-        expectedSize - chunkNumber * chunkSize,
-    );
 
     const expectedChunkHash = req.headers["x-chunk-hash"];
 
@@ -147,98 +120,569 @@ export const uploadChunk = async (req, fileId, chunkId) => {
         throw new AppError("A valid SHA-256 chunk hash is required", 400);
     }
 
-    const uploadDirectory = path.join(
-        process.cwd(),
-        "storage",
-        "chunks",
-        fileId,
-    );
+    const attemptId = crypto.randomUUID();
 
+    const uploadDirectory = path.join(process.cwd(), "storage", "chunks", fileId);
+
+    // Each attempt writes to its own file, so two requests can never share one.
     const tempPath = path.join(
         uploadDirectory,
-        `${chunkNumber}.uploading`,
+        `${chunkNumber}.${attemptId}.uploading`,
     );
 
-    const chunkPath = path.join(
-        uploadDirectory,
-        `${chunkNumber}.part`,
-    );
+    let expectedChunkSize;
 
-    await fs.promises.mkdir(uploadDirectory, {
-        recursive: true,
-    });
+    // Register the attempt while holding the upload row lock. Completion takes
+    // the same lock, so it cannot start between this status check and the insert.
+    const client = await chunkRepository.beginTransaction();
 
-    let totalChunkSize = 0;
-    const hash = crypto.createHash("sha256");
+    try {
+        const upload = await chunkRepository.lockUpload(client, fileId);
 
-    const transformer = new Transform({
+        if (!upload) {
+            throw new AppError("Upload not found", 404);
+        }
+
+        if (upload.total_chunks === null) {
+            throw new AppError("Upload is not a resumable upload", 409);
+        }
+
+        if (upload.status === "completed") {
+            throw new AppError("Upload already completed", 409);
+        }
+
+        if (upload.status === "assembling") {
+            throw new AppError("Upload is being completed; no more chunks are accepted", 409);
+        }
+
+        if (upload.status === "failed") {
+            throw new AppError("Upload has failed", 410);
+        }
+
+        if (chunkNumber >= upload.total_chunks) {
+            throw new AppError("Invalid chunk number", 400);
+        }
+
+        const chunkSize = Number(upload.chunk_size);
+        const expectedSize = Number(upload.expected_size);
+
+        // The last chunk is usually smaller than chunkSize.
+        expectedChunkSize = Math.min(chunkSize, expectedSize - chunkNumber * chunkSize);
+
+        const alreadyRecorded = await chunkRepository.isChunkRecorded(
+            client,
+            fileId,
+            chunkNumber,
+        );
+
+        if (alreadyRecorded) {
+            throw new AppError("Chunk already uploaded", 409);
+        }
+
+        const attempt = await chunkRepository.createChunkAttempt(
+            client,
+            attemptId,
+            fileId,
+            chunkNumber,
+            expectedChunkSize,
+            expectedChunkHash.toLowerCase(),
+            tempPath,
+        );
+
+        if (!attempt) {
+            throw new AppError("Chunk is already being uploaded", 409);
+        }
+
+        if (upload.status === "initiated") {
+            await chunkRepository.updateUploadStatus(client, fileId, "in_progress");
+        }
+
+        await chunkRepository.commitTransaction(client);
+    } catch (error) {
+        await chunkRepository.rollbackTransaction(client);
+        throw error;
+    }
+
+    let receivedBytes = 0;
+
+    // Stop oversized bodies early instead of filling the disk.
+    // Exact size and hash are checked later by the verification worker.
+    const sizeLimiter = new Transform({
         transform(chunk, encoding, callback) {
-            totalChunkSize += chunk.length;
+            receivedBytes += chunk.length;
 
-            // Reject oversized requests before writing more bytes.
-            if (totalChunkSize > expectedChunkSize) {
-                callback(new Error("CHUNK_SIZE_EXCEEDED"));
+            if (receivedBytes > expectedChunkSize) {
+                callback(new AppError("Chunk exceeds its expected size", 400));
                 return;
             }
 
-            hash.update(chunk);
             callback(null, chunk);
         },
     });
 
-    try {
-        // Update the upload state only after initial validation.
-        if (fileInfo.status === "initiated") {
-            await fileRepository.updateStatus(fileId, "in_progress");
+    // Keep the lease alive while bytes arrive, so recovery never deletes
+    // a file that is still being written. If a renewal fails, recovery may
+    // remove this attempt at any moment, so stop the upload instead of
+    // continuing without a lease.
+    const heartbeat = setInterval(async () => {
+        let renewed = false;
+
+        try {
+            renewed = await chunkRepository.renewStreamingLease(attemptId);
+        } catch (error) {
+            console.error("Failed to renew chunk lease:", attemptId, error);
         }
+
+        if (!renewed) {
+            clearInterval(heartbeat);
+            sizeLimiter.destroy(
+                new AppError("Chunk upload lease was lost; please retry the chunk", 409),
+            );
+        }
+    }, LEASE_RENEW_INTERVAL_MS);
+
+    try {
+        await fs.promises.mkdir(uploadDirectory, { recursive: true });
 
         await pipeline(
             req,
-            transformer,
+            sizeLimiter,
             fs.createWriteStream(tempPath, { flags: "wx" }),
         );
+    } catch (error) {
+        // Clean up, but never let a cleanup failure hide the original error.
+        // If cleanup fails, the expired lease lets recovery remove both later.
+        await fs.promises.rm(tempPath, { force: true }).catch(() => { });
+        await chunkRepository.deleteChunkAttempt(attemptId).catch(() => { });
+        throw error;
+    } finally {
+        clearInterval(heartbeat);
+    }
 
-        if (totalChunkSize !== expectedChunkSize) {
+    let pendingAttempt;
+
+    try {
+        pendingAttempt = await chunkRepository.markAttemptPendingVerification(attemptId);
+    } catch (error) {
+        // We cannot tell whether the update committed. Removing our own attempt
+        // is safe either way: if a worker already claimed it, it holds the row
+        // lock, our delete waits for it, and a missing file only means the chunk
+        // is rejected and re-sent. If this cleanup fails too, the streaming lease
+        // expires and recovery removes both.
+        await fs.promises.rm(tempPath, { force: true }).catch(() => { });
+        await chunkRepository.deleteChunkAttempt(attemptId).catch(() => { });
+        throw error;
+    }
+
+    if (!pendingAttempt) {
+        // Our lease expired, so this chunk must not be published. The attempt ID
+        // belongs only to this request, so removing it cannot affect a retry.
+        await fs.promises.rm(tempPath, { force: true }).catch(() => { });
+        await chunkRepository.deleteChunkAttempt(attemptId).catch(() => { });
+        throw new AppError("Chunk upload timed out; please retry the chunk", 409);
+    }
+
+    // If this fails the attempt is still pending, and the scheduled sweep verifies it.
+    try {
+        await chunkVerificationQueue.add(VERIFY_CHUNKS_JOB, {});
+    } catch (error) {
+        console.error("Failed to enqueue chunk verification:", error);
+    }
+
+    return {
+        uploadId: fileId,
+        chunkNumber,
+        status: "pending_verification",
+    };
+};
+
+export const getUploadStatus = async (fileId) => {
+    if (!UUID_PATTERN.test(fileId)) {
+        throw new AppError("Invalid upload ID", 400);
+    }
+
+    const upload = await chunkRepository.getFileInfo(fileId);
+
+    if (!upload) {
+        throw new AppError("Upload not found", 404);
+    }
+
+    // Normal Busboy uploads have no chunks, so chunk status does not apply.
+    if (upload.total_chunks === null) {
+        throw new AppError("Upload is not a resumable upload", 409);
+    }
+
+    const totalChunks = upload.total_chunks;
+    const chunkRows = await chunkRepository.getChunkStates(fileId);
+
+    const uploadedChunks = [];
+    const uploadingChunks = [];
+    const pendingVerificationChunks = [];
+
+    for (const row of chunkRows) {
+        if (row.status === "uploaded") {
+            uploadedChunks.push(row.chunk_number);
+        } else if (row.status === "streaming") {
+            uploadingChunks.push(row.chunk_number);
+        } else {
+            pendingVerificationChunks.push(row.chunk_number);
+        }
+    }
+
+    // Check every expected chunk number so gaps at the start, middle,
+    // and end are all detected. Active and pending chunks are not missing.
+    const knownChunks = new Set([
+        ...uploadedChunks,
+        ...uploadingChunks,
+        ...pendingVerificationChunks,
+    ]);
+    const missingChunks = [];
+
+    for (let chunkNumber = 0; chunkNumber < totalChunks; chunkNumber++) {
+        if (!knownChunks.has(chunkNumber)) {
+            missingChunks.push(chunkNumber);
+        }
+    }
+
+    return {
+        uploadId: upload.id,
+        status: upload.status,
+        totalChunks,
+        uploadedChunks,
+        uploadingChunks,
+        pendingVerificationChunks,
+        missingChunks,
+    };
+};
+
+export const completeUpload = async (fileId) => {
+    if (!UUID_PATTERN.test(fileId)) {
+        throw new AppError("Invalid upload ID", 400);
+    }
+
+    let upload;
+    let recordedChunks;
+    let assemblyToken;
+
+    // Decide under the upload row lock. Chunk registration takes the same lock,
+    // so once we set 'assembling' no new chunk upload can start.
+    const client = await chunkRepository.beginTransaction();
+
+    try {
+        upload = await chunkRepository.lockUpload(client, fileId);
+
+        if (!upload) {
+            throw new AppError("Upload not found", 404);
+        }
+
+        if (upload.total_chunks === null) {
+            throw new AppError("Upload is not a resumable upload", 409);
+        }
+
+        // Retrying a completion that already succeeded is not an error.
+        if (upload.status === "completed") {
+            await chunkRepository.rollbackTransaction(client);
+            return {
+                ready: true,
+                uploadId: upload.id,
+                status: upload.status,
+            };
+        }
+
+        if (upload.status === "assembling") {
+            throw new AppError("Upload is already being completed", 409);
+        }
+
+        if (upload.status === "failed") {
+            throw new AppError("Upload has failed", 410);
+        }
+
+        recordedChunks = await chunkRepository.getRecordedChunks(client, fileId);
+        const attemptRows = await chunkRepository.getChunkAttempts(fileId, client);
+
+        const uploadedChunks = [];
+        const uploadingChunks = [];
+        const pendingVerificationChunks = [];
+
+        for (const row of recordedChunks) {
+            uploadedChunks.push(row.chunk_number);
+        }
+
+        for (const row of attemptRows) {
+            if (row.status === "streaming") {
+                uploadingChunks.push(row.chunk_number);
+            } else {
+                pendingVerificationChunks.push(row.chunk_number);
+            }
+        }
+
+        const knownChunks = new Set([
+            ...uploadedChunks,
+            ...uploadingChunks,
+            ...pendingVerificationChunks,
+        ]);
+        const missingChunks = [];
+
+        for (let chunkNumber = 0; chunkNumber < upload.total_chunks; chunkNumber++) {
+            if (!knownChunks.has(chunkNumber)) {
+                missingChunks.push(chunkNumber);
+            }
+        }
+
+        if (
+            uploadingChunks.length > 0 ||
+            pendingVerificationChunks.length > 0 ||
+            missingChunks.length > 0
+        ) {
+            await chunkRepository.rollbackTransaction(client);
+            return {
+                ready: false,
+                message: "Upload is not ready to complete; retry once every chunk is verified",
+                uploadId: upload.id,
+                status: upload.status,
+                uploadingChunks,
+                pendingVerificationChunks,
+                missingChunks,
+            };
+        }
+
+        assemblyToken = await chunkRepository.beginAssembly(client, fileId);
+        await chunkRepository.commitTransaction(client);
+    } catch (error) {
+        await chunkRepository.rollbackTransaction(client);
+        throw error;
+    }
+
+    // The temp file is named after the assembly token, so an assembler that
+    // lost ownership can never write into the file of the one that replaced it.
+    // The final path is the same as the normal upload's, so retrieval and the
+    // completed-upload audit work unchanged.
+    const tempPath = path.join(
+        process.cwd(),
+        "storage",
+        "temp",
+        `${fileId}.${assemblyToken}.tmp`,
+    );
+    const finalPath = path.join(
+        process.cwd(),
+        "storage",
+        "finished",
+        `${fileId}${upload.extension}`,
+    );
+
+    // Lets recovery tell a live assembly from a crashed one. If a renewal fails,
+    // recovery may take over at any moment, so stop assembling instead of
+    // continuing without ownership (same rule as the chunk streaming lease).
+    const abortController = new AbortController();
+    const heartbeat = setInterval(async () => {
+        let renewed = false;
+
+        try {
+            renewed = await chunkRepository.touchAssemblingUpload(fileId, assemblyToken);
+        } catch (error) {
+            console.error("Failed to renew assembly heartbeat:", fileId, error);
+        }
+
+        if (!renewed) {
+            clearInterval(heartbeat);
+            abortController.abort(
+                new AppError("Upload completion lost its lease; please retry", 409),
+            );
+        }
+    }, LEASE_RENEW_INTERVAL_MS);
+
+    // Set when stored parts turn out to be missing or damaged. Those chunks are
+    // un-recorded so the client can re-send them, instead of every retry of the
+    // completion failing the same way forever.
+    let damagedChunks = null;
+
+    try {
+        // A fresh checkout has no storage/temp or storage/finished directory.
+        await fs.promises.mkdir(path.dirname(tempPath), { recursive: true });
+        await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
+
+        // Cheap first pass: every part must exist with its recorded size, so all
+        // lost or truncated parts are reported in one response.
+        const badParts = [];
+
+        for (const chunk of recordedChunks) {
+            const stats = await fs.promises.stat(chunk.storage_path).catch((error) => {
+                if (error.code === "ENOENT") {
+                    return null;
+                }
+
+                throw error;
+            });
+
+            if (!stats || !stats.isFile() || stats.size !== Number(chunk.size)) {
+                badParts.push(chunk.chunk_number);
+            }
+        }
+
+        if (badParts.length > 0) {
+            damagedChunks = badParts;
+            throw new AppError("Some uploaded chunks are missing from storage", 409);
+        }
+
+        const hash = crypto.createHash("sha256");
+        let size = 0;
+
+        // Read every part in order (recordedChunks is sorted by chunk_number)
+        // and stream it into one file. Each part is checked against the hash it
+        // was verified with, so a part damaged on disk is identified exactly.
+        // pipeline handles backpressure and closes the output file on failure.
+        await pipeline(
+            async function* () {
+                for (const chunk of recordedChunks) {
+                    const partHash = crypto.createHash("sha256");
+
+                    for await (const data of fs.createReadStream(chunk.storage_path)) {
+                        partHash.update(data);
+                        hash.update(data);
+                        size += data.length;
+                        yield data;
+                    }
+
+                    if (partHash.digest("hex") !== chunk.hash) {
+                        damagedChunks = [chunk.chunk_number];
+                        throw new AppError("An uploaded chunk is damaged in storage", 409);
+                    }
+                }
+            },
+            fs.createWriteStream(tempPath, { flags: "wx" }),
+            { signal: abortController.signal },
+        );
+
+        const actualHash = hash.digest("hex");
+
+        if (size !== Number(upload.expected_size) || actualHash !== upload.expected_hash) {
+            // Every part matches the hash the client declared for it, so the
+            // client's expectedHash for the whole file is wrong. Retrying cannot
+            // help: the upload fails and its parts are removed.
+            await fs.promises.rm(tempPath, { force: true }).catch(() => { });
+
+            const failed = await chunkRepository.failAssembledUpload(fileId, assemblyToken);
+
+            if (!failed) {
+                throw new AppError("Upload completion was interrupted; please retry", 409);
+            }
+
+            await fs.promises
+                .rm(path.join(process.cwd(), "storage", "chunks", fileId), {
+                    recursive: true,
+                    force: true,
+                })
+                .catch((error) => {
+                    console.error("Failed to remove chunk directory:", fileId, error);
+                });
+
             throw new AppError(
-                `Chunk size mismatch: expected ${expectedChunkSize}, got ${totalChunkSize}`,
-                400,
+                "Assembled file does not match the expected hash; the upload has failed",
+                422,
             );
         }
 
-        const actualChunkHash = hash.digest("hex");
+        await fs.promises.rename(tempPath, finalPath);
 
-        if (actualChunkHash !== expectedChunkHash.toLowerCase()) {
-            throw new AppError("Chunk hash mismatch", 400);
+        const completed = await chunkRepository.completeAssembledUpload(
+            fileId,
+            assemblyToken,
+            finalPath,
+            size,
+            actualHash,
+        );
+
+        if (!completed) {
+            // Recovery decided this assembly had crashed and took it over.
+            throw new AppError("Upload completion was interrupted; please retry", 409);
+        }
+    } catch (error) {
+        // Keep the verified .part files so the client can retry completion.
+        await fs.promises.rm(tempPath, { force: true }).catch(() => { });
+
+        if (damagedChunks) {
+            // Un-record the damaged chunks (only while we still own the assembly),
+            // then return to in_progress so the client re-sends them.
+            const discarded = await chunkRepository
+                .discardRecordedChunks(fileId, assemblyToken, damagedChunks)
+                .catch((discardError) => {
+                    console.error("Failed to discard damaged chunks:", fileId, discardError);
+                    return [];
+                });
+
+            for (const row of discarded) {
+                await fs.promises.rm(row.storage_path, { force: true }).catch(() => { });
+            }
+
+            await chunkRepository.revertAssemblingUpload(fileId, assemblyToken).catch(() => { });
+            clearInterval(heartbeat);
+
+            if (discarded.length > 0) {
+                return {
+                    ready: false,
+                    message: "Some chunks were missing or damaged in storage; re-send them and retry",
+                    uploadId: fileId,
+                    status: "in_progress",
+                    uploadingChunks: [],
+                    pendingVerificationChunks: [],
+                    missingChunks: discarded.map((row) => row.chunk_number).sort((a, b) => a - b),
+                };
+            }
+
+            throw error;
         }
 
-        await fs.promises.rename(tempPath, chunkPath);
+        await chunkRepository.revertAssemblingUpload(fileId, assemblyToken).catch(() => { });
 
-        await chunkRepository.recordUploadedChunk({
-            uploadId: fileId,
-            chunkNumber,
-            size: totalChunkSize,
-            hash: actualChunkHash,
-            storagePath: chunkPath,
-        });
-
-        return {
-            uploadId: fileId,
-            chunkNumber,
-            size: totalChunkSize,
-            hash: actualChunkHash,
-            status: "uploaded",
-        };
-    } catch (error) {
-        // Remove partial data if it still exists.
-        await fs.promises.unlink(tempPath).catch(() => {});
-
-        if (error.message === "CHUNK_SIZE_EXCEEDED") {
-            throw new AppError("Chunk exceeds its expected size", 400);
+        // pipeline reports an abort as a generic AbortError; report the reason instead.
+        if (error.name === "AbortError" && abortController.signal.aborted) {
+            throw abortController.signal.reason;
         }
 
         throw error;
+    } finally {
+        clearInterval(heartbeat);
     }
+
+    // The assembled file is verified and recorded, so the parts are no longer needed.
+    // If this fails, cleanupOrphanedTempFiles removes them on a later sweep.
+    await fs.promises
+        .rm(path.join(process.cwd(), "storage", "chunks", fileId), {
+            recursive: true,
+            force: true,
+        })
+        .catch((error) => {
+            console.error("Failed to remove chunk directory:", fileId, error);
+        });
+
+    return {
+        ready: true,
+        uploadId: fileId,
+        status: "completed",
+    };
 };
 
 
+export const deleteExpiredChunkStreams = async () => {
+    const attempts = await chunkRepository.getExpiredChunkStreams();
 
+    let deleted = 0;
+
+    for (const attempt of attempts) {
+        try {
+            await fs.promises.rm(attempt.temp_path, { force: true });
+
+            await chunkRepository.deleteExpiredStreamAttempt(attempt.id);
+
+            deleted++;
+        } catch (error) {
+            console.error(
+                "Failed to clean expired chunk stream:",
+                attempt.temp_path,
+                error
+            );
+        }
+    }
+
+    return deleted;
+};

@@ -4,6 +4,7 @@ import app from "./app.js";
 import pool from "./config/db.js";
 import initialiseFileUploadSchedulers from "./schedulers/fileUpload.schedulers.js";
 import "./workers/fileUploadRecovery.worker.js";
+import "./workers/chunkVerification.worker.js";
 
 await initialiseFileUploadSchedulers();
 
