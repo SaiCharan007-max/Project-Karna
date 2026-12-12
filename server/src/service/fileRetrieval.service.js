@@ -1,15 +1,120 @@
+import fs from "node:fs";
+import path from "node:path";
+
 import * as fileRetrievalRepo from "../repositories/fileRetrieval.repository.js";
 import AppError from "../utils/AppError.js";
-import fs from "fs";
+import { storagePath } from "../utils/storage.utils.js";
+
+const UUID_PATTERN =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const ALLOWED_SORT_BY = new Set(["name", "size", "date"]);
+const ALLOWED_SORT_ORDER = new Set(["asc", "desc"]);
+const ALLOWED_STATUS_FILTERS = new Set([
+    "all",
+    "active",
+    "initiated",
+    "in_progress",
+    "assembling",
+    "completed",
+    "failed",
+    "storage_missing",
+]);
+
+const assertValidId = (fileId) => {
+    if (typeof fileId !== "string" || !UUID_PATTERN.test(fileId)) {
+        throw new AppError("Invalid file ID", 400);
+    }
+};
+
+const isInsideDirectory = (targetPath, rootDir) => {
+    const resolvedRoot = path.resolve(rootDir);
+    const resolvedTarget = path.resolve(targetPath);
+    const relative = path.relative(resolvedRoot, resolvedTarget);
+    return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+};
+
+// Never expose internal filesystem paths (storage_path) or internal tokens to clients.
+const toFileDto = (row) => ({
+    id: row.id,
+    name: row.original_name,
+    mimeType: row.mime_type || "application/octet-stream",
+    extension: row.extension || "",
+    size: Number(row.total_size ?? row.expected_size ?? 0),
+    expectedSize: row.expected_size !== null ? Number(row.expected_size) : null,
+    hash: row.actual_hash || row.expected_hash || null,
+    status: row.status,
+    chunkSize: row.chunk_size !== null ? Number(row.chunk_size) : null,
+    totalChunks: row.total_chunks !== null ? Number(row.total_chunks) : null,
+    verifiedChunks: row.verified_chunks !== undefined ? Number(row.verified_chunks) : null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+});
+
+export const listFiles = async (query = {}) => {
+    const search = typeof query.q === "string" ? query.q.slice(0, 200) : "";
+    const sortBy = ALLOWED_SORT_BY.has(query.sortBy) ? query.sortBy : "date";
+    const sortOrder = ALLOWED_SORT_ORDER.has(query.sortOrder) ? query.sortOrder : "desc";
+    const status = ALLOWED_STATUS_FILTERS.has(query.status) ? query.status : "all";
+
+    const parsedLimit = Number(query.limit);
+    const parsedOffset = Number(query.offset);
+    const limit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 200) : 100;
+    const offset = Number.isInteger(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+
+    const [{ rows, total }, usage] = await Promise.all([
+        fileRetrievalRepo.listFiles({ search, sortBy, sortOrder, status, limit, offset }),
+        fileRetrievalRepo.getStorageUsage(),
+    ]);
+
+    return {
+        files: rows.map(toFileDto),
+        total,
+        limit,
+        offset,
+        storageUsage: {
+            usedBytes: Number(usage.used_bytes),
+            completedFiles: usage.completed_files,
+            activeUploads: usage.active_uploads,
+            missingFiles: usage.missing_files,
+            failedUploads: usage.failed_uploads,
+        },
+    };
+};
+
+export const getStorageUsage = async () => {
+    const usage = await fileRetrievalRepo.getStorageUsage();
+    return {
+        usedBytes: Number(usage.used_bytes),
+        completedFiles: usage.completed_files,
+        activeUploads: usage.active_uploads,
+        missingFiles: usage.missing_files,
+        failedUploads: usage.failed_uploads,
+    };
+};
+
+export const getFileMetadata = async (fileId) => {
+    assertValidId(fileId);
+    const row = await fileRetrievalRepo.getFileById(fileId);
+    if (!row) {
+        throw new AppError("File not found", 404);
+    }
+    return toFileDto(row);
+};
 
 export const getFileById = async (fileId) => {
+    assertValidId(fileId);
     const fileData = await fileRetrievalRepo.getFileById(fileId);
 
     if (!fileData) {
         throw new AppError("File not found", 404);
     }
 
-    if (fileData.status === "in_progress") {
+    if (
+        fileData.status === "initiated" ||
+        fileData.status === "in_progress" ||
+        fileData.status === "assembling"
+    ) {
         throw new AppError("File upload is still in progress", 409);
     }
 
@@ -17,19 +122,119 @@ export const getFileById = async (fileId) => {
         throw new AppError("File upload failed", 410);
     }
 
-    if (fileData.status !== "completed") {
+    if (fileData.status === "storage_missing") {
+        throw new AppError("File is no longer available", 404);
+    }
+
+    if (fileData.status !== "completed" || !fileData.storage_path) {
         throw new AppError("File is not available", 409);
     }
 
+    const finishedRoot = storagePath("finished");
+    if (!isInsideDirectory(fileData.storage_path, finishedRoot)) {
+        throw new AppError("Invalid file storage location", 403);
+    }
+
+    const resolvedPath = path.resolve(fileData.storage_path);
+    let stats;
+
     try {
-        await fs.promises.stat(fileData.storage_path);
+        stats = await fs.promises.stat(resolvedPath);
     } catch (error) {
         if (error.code === "ENOENT") {
+            await fileRetrievalRepo.markStorageMissing(fileId).catch(() => {});
             throw new AppError("File is no longer available", 404);
         }
-
         throw error;
     }
 
-    return fileData;
+    if (!stats.isFile()) {
+        throw new AppError("File is no longer available", 404);
+    }
+
+    return {
+        ...fileData,
+        storage_path: resolvedPath,
+        mime_type: fileData.mime_type || "application/octet-stream",
+        total_size: stats.size,
+    };
+};
+
+export const renameFile = async (fileId, name) => {
+    assertValidId(fileId);
+
+    if (typeof name !== "string") {
+        throw new AppError("A valid filename is required", 400);
+    }
+
+    const trimmed = name.trim();
+    if (
+        !trimmed ||
+        trimmed.length > 255 ||
+        trimmed === "." ||
+        trimmed === ".." ||
+        /[\\/\0]/.test(trimmed)
+    ) {
+        throw new AppError("Filename cannot be empty or contain slashes", 400);
+    }
+
+    const existing = await fileRetrievalRepo.getFileById(fileId);
+    if (!existing) {
+        throw new AppError("File not found", 404);
+    }
+
+    if (existing.status === "assembling") {
+        throw new AppError("Cannot rename a file while it is assembling", 409);
+    }
+
+    const extension = path.extname(trimmed).toLowerCase().slice(0, 20);
+    const updated = await fileRetrievalRepo.renameFile(fileId, trimmed, extension);
+    if (!updated) {
+        throw new AppError("File could not be renamed right now", 409);
+    }
+
+    return toFileDto({ ...updated, verified_chunks: existing.verified_chunks });
+};
+
+const removeFileIfInsideStorage = async (targetPath) => {
+    if (!targetPath) return;
+    if (!isInsideDirectory(targetPath, storagePath())) {
+        throw new AppError("Refusing to delete file outside storage directory", 403);
+    }
+    try {
+        await fs.promises.unlink(path.resolve(targetPath));
+    } catch (error) {
+        if (error.code === "ENOENT") return;
+        throw error;
+    }
+};
+
+export const deleteFile = async (fileId) => {
+    assertValidId(fileId);
+    const client = await fileRetrievalRepo.beginTransaction();
+
+    try {
+        const upload = await fileRetrievalRepo.lockUploadForDelete(client, fileId);
+        if (!upload) {
+            throw new AppError("File not found", 404);
+        }
+
+        if (upload.status === "assembling") {
+            throw new AppError("Cannot delete a file while assembly is in progress", 409);
+        }
+
+        await fileRetrievalRepo.deleteUploadRow(client, fileId);
+
+        // Remove physical storage files while holding the DB lock so filesystem errors
+        // roll back the DB delete cleanly instead of leaving orphaned files behind.
+        await removeFileIfInsideStorage(upload.storage_path);
+        await removeFileIfInsideStorage(storagePath("temp", `${fileId}.tmp`));
+        await fs.promises.rm(storagePath("chunks", fileId), { recursive: true, force: true });
+
+        await fileRetrievalRepo.commitTransaction(client);
+        return { deleted: true, id: fileId };
+    } catch (error) {
+        await fileRetrievalRepo.rollbackTransaction(client);
+        throw error;
+    }
 };

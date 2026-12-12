@@ -8,7 +8,11 @@ import bodyParser from 'body-parser';
 import errorHandler from './middleware/errorHandler.js';
 
 const app = express();
-app.use(cors());
+app.use(
+    cors({
+        exposedHeaders: ["Content-Disposition", "Content-Length", "Content-Type"],
+    }),
+);
 app.use(bodyParser.json());
 
 app.use("/", healthRoutes);

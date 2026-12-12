@@ -233,3 +233,91 @@ export async function fetchFileForDownload(fileId) {
   return response;
 }
 
+export function getFileContentUrl(fileId, { inline = false } = {}) {
+  return `${apiBase}/files/${encodeURIComponent(fileId)}${inline ? "?inline=1" : ""}`;
+}
+
+export async function listFiles({
+  q = "",
+  sortBy = "date",
+  sortOrder = "desc",
+  status = "all",
+  limit = 100,
+  offset = 0,
+  signal,
+} = {}) {
+  const params = new URLSearchParams();
+  if (q.trim()) params.set("q", q.trim());
+  if (sortBy) params.set("sortBy", sortBy);
+  if (sortOrder) params.set("sortOrder", sortOrder);
+  if (status && status !== "all") params.set("status", status);
+  params.set("limit", String(limit));
+  params.set("offset", String(offset));
+
+  let response;
+  try {
+    response = await fetch(`${apiBase}/files?${params.toString()}`, { signal });
+  } catch (error) {
+    if (error.name === "AbortError") throw error;
+    throw new ApiError("Network error while loading files", 0);
+  }
+
+  const payload = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new ApiError(payload?.message || "Failed to load files", response.status, payload);
+  }
+  return payload;
+}
+
+export async function getFileMetadata(fileId, { signal } = {}) {
+  let response;
+  try {
+    response = await fetch(`${apiBase}/files/${encodeURIComponent(fileId)}/meta`, { signal });
+  } catch (error) {
+    if (error.name === "AbortError") throw error;
+    throw new ApiError("Network error while loading file details", 0);
+  }
+
+  const payload = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new ApiError(payload?.message || "Failed to load file details", response.status, payload);
+  }
+  return payload;
+}
+
+export async function renameFile(fileId, name) {
+  let response;
+  try {
+    response = await fetch(`${apiBase}/files/${encodeURIComponent(fileId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+  } catch {
+    throw new ApiError("Network error while renaming file", 0);
+  }
+
+  const payload = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new ApiError(payload?.message || "Failed to rename file", response.status, payload);
+  }
+  return payload;
+}
+
+export async function deleteFile(fileId) {
+  let response;
+  try {
+    response = await fetch(`${apiBase}/files/${encodeURIComponent(fileId)}`, {
+      method: "DELETE",
+    });
+  } catch {
+    throw new ApiError("Network error while deleting file", 0);
+  }
+
+  const payload = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new ApiError(payload?.message || "Failed to delete file", response.status, payload);
+  }
+  return payload;
+}
+
