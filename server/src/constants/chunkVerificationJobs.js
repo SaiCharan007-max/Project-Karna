@@ -1,8 +1,19 @@
+const readNonNegativeInt = (envName, fallback) => {
+    const raw = process.env[envName];
+    if (!raw) return fallback;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+};
+
 // Job names on the "chunk-verification" queue.
-
-// Added after each chunk finishes streaming: verify pending attempts only.
 export const VERIFY_CHUNKS_JOB = "verify-chunks";
+export const RECOVER_UPLOADS_JOB = "recover-uploads";
+export const CLEANUP_TEMP_FILES_JOB = "cleanup-temp-files";
 
-// Added once a minute by the job scheduler: the full recovery sweep
-// (expired streams, pending attempts, stalled assemblies, orphaned temp files).
-export const CHUNK_MAINTENANCE_JOB = "process-chunk-uploads";
+// Shared retry, lease, and retention configuration.
+export const VERIFICATION_RETRY_DELAY_SECONDS = 30;
+export const MAX_VERIFICATION_ATTEMPTS = readNonNegativeInt("MAX_VERIFICATION_ATTEMPTS", 5);
+export const STALE_ASSEMBLY_TIMEOUT_SECONDS = readNonNegativeInt("STALE_ASSEMBLY_TIMEOUT_SECONDS", 120);
+export const STALE_UPLOAD_TTL_SECONDS = readNonNegativeInt("UPLOAD_EXPIRATION_SECONDS", 24 * 60 * 60);
+export const TEMP_FILE_MIN_AGE_MS = readNonNegativeInt("TEMP_FILE_MIN_AGE_MS", 5 * 60 * 1000);
+export const ASSEMBLY_HEARTBEAT_INTERVAL_MS = 30 * 1000;

@@ -195,6 +195,8 @@ export const uploadChunk = async (req, fileId, chunkId) => {
 
         if (upload.status === "initiated") {
             await chunkRepository.updateUploadStatus(client, fileId, "in_progress");
+        } else {
+            await chunkRepository.touchUploadUpdatedAt(client, fileId);
         }
 
         await chunkRepository.commitTransaction(client);

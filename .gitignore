@@ -1,4 +1,6 @@
 node_modules/
 .env
-/server/storage/temp/*
-/server/storage/finished/*
+Notes/
+/server/storage/temp/
+/server/storage/finished/
+/server/storage/chunks/

@@ -166,6 +166,15 @@ export const updateUploadStatus = async (client, uploadId, status) => {
     );
 };
 
+export const touchUploadUpdatedAt = async (client, uploadId) => {
+    await client.query(
+        `UPDATE uploads
+        SET updated_at = NOW()
+        WHERE id = $1`,
+        [uploadId]
+    );
+};
+
 export const isChunkRecorded = async (client, uploadId, chunkNumber) => {
     const result = await client.query(
         `SELECT 1
@@ -405,6 +414,17 @@ export const deleteExpiredStreamAttempt = async (id) => {
     );
 };
 
+export const deleteExpiredStreamingAttempts = async () => {
+    const result = await pool.query(
+        `DELETE FROM chunk_upload_attempts
+        WHERE status = 'streaming'
+            AND lease_expires_at < NOW()
+        RETURNING id, temp_path`
+    );
+
+    return result.rows;
+};
+
 // ------------------------------------------------------------
 // Assembly
 // ------------------------------------------------------------
@@ -527,13 +547,13 @@ export const revertAssemblingUpload = async (uploadId, assemblyToken) => {
 // (if it is in fact still running) and any earlier recovery of the same upload.
 // previous_assembly_token names the previous assembler's temp file; it is NULL
 // for uploads that entered 'assembling' before migration 001.
-export const claimStaleAssemblingUpload = async () => {
+export const claimStaleAssemblingUpload = async (timeoutSeconds = 120) => {
     const result = await pool.query(
         `WITH stale AS (
             SELECT id, assembly_token
             FROM uploads
             WHERE status = 'assembling'
-                AND updated_at < NOW() - INTERVAL '2 minutes'
+                AND updated_at < NOW() - make_interval(secs => $1)
             ORDER BY updated_at ASC
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -547,9 +567,198 @@ export const claimStaleAssemblingUpload = async () => {
             uploads.extension,
             uploads.expected_size,
             uploads.expected_hash,
+            uploads.total_chunks,
             uploads.assembly_token,
-            stale.assembly_token AS previous_assembly_token`
+            stale.assembly_token AS previous_assembly_token`,
+        [timeoutSeconds]
     );
 
     return result.rows[0] || null;
+};
+
+// Claims one idle 'in_progress' upload whose chunks are all verified in PostgreSQL
+// so it can be assembled automatically when the client never called /complete.
+export const claimReadyToAssembleUpload = async (idleSeconds = 120) => {
+    const result = await pool.query(
+        `WITH ready AS (
+            SELECT u.id
+            FROM uploads u
+            WHERE u.total_chunks IS NOT NULL
+                AND u.status = 'in_progress'
+                AND u.updated_at < NOW() - make_interval(secs => $1)
+                AND NOT EXISTS (
+                    SELECT 1 FROM chunk_upload_attempts a WHERE a.upload_id = u.id
+                )
+                AND (
+                    SELECT COUNT(*)::int
+                    FROM upload_chunks c
+                    WHERE c.upload_id = u.id AND c.status = 'uploaded'
+                ) = u.total_chunks
+            ORDER BY u.updated_at ASC
+            LIMIT 1
+            FOR UPDATE OF u SKIP LOCKED
+        )
+        UPDATE uploads
+        SET
+            status = 'assembling',
+            assembly_token = gen_random_uuid(),
+            updated_at = NOW()
+        FROM ready
+        WHERE uploads.id = ready.id
+        RETURNING
+            uploads.id,
+            uploads.extension,
+            uploads.expected_size,
+            uploads.expected_hash,
+            uploads.total_chunks,
+            uploads.assembly_token,
+            NULL::uuid AS previous_assembly_token`,
+        [idleSeconds]
+    );
+
+    return result.rows[0] || null;
+};
+
+// Expires one abandoned chunked upload past retention TTL and clears its chunk rows.
+export const claimExpiredChunkedUpload = async (ttlSeconds) => {
+    const client = await beginTransaction();
+
+    try {
+        const candidate = await client.query(
+            `SELECT u.id
+            FROM uploads u
+            WHERE u.total_chunks IS NOT NULL
+                AND u.status IN ('initiated', 'in_progress')
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM chunk_upload_attempts a
+                    WHERE a.upload_id = u.id
+                        AND (
+                            a.status = 'pending_verification'
+                            OR (a.status = 'streaming' AND a.lease_expires_at >= NOW())
+                        )
+                )
+                AND GREATEST(
+                    u.updated_at,
+                    COALESCE((SELECT MAX(c.updated_at) FROM upload_chunks c WHERE c.upload_id = u.id), u.updated_at),
+                    COALESCE((SELECT MAX(a.updated_at) FROM chunk_upload_attempts a WHERE a.upload_id = u.id), u.updated_at)
+                ) < NOW() - make_interval(secs => $1)
+            ORDER BY u.updated_at ASC
+            LIMIT 1
+            FOR UPDATE OF u SKIP LOCKED`,
+            [ttlSeconds]
+        );
+
+        const row = candidate.rows[0];
+        if (!row) {
+            await rollbackTransaction(client);
+            return null;
+        }
+
+        await client.query(`DELETE FROM chunk_upload_attempts WHERE upload_id = $1`, [row.id]);
+        await client.query(`DELETE FROM upload_chunks WHERE upload_id = $1`, [row.id]);
+        await client.query(`UPDATE uploads SET status = 'failed', updated_at = NOW() WHERE id = $1`, [row.id]);
+
+        await commitTransaction(client);
+        return { id: row.id };
+    } catch (error) {
+        await rollbackTransaction(client);
+        throw error;
+    }
+};
+
+// ------------------------------------------------------------
+// Recovery & cleanup queries
+// ------------------------------------------------------------
+
+export const getUploadsByIds = async (uploadIds) => {
+    if (!uploadIds || uploadIds.length === 0) return [];
+    const result = await pool.query(
+        `SELECT id, status, assembly_token, total_chunks
+        FROM uploads
+        WHERE id = ANY($1::uuid[])`,
+        [uploadIds]
+    );
+    return result.rows;
+};
+
+export const getChunkReferencesForUploads = async (uploadIds) => {
+    if (!uploadIds || uploadIds.length === 0) {
+        return { recordedChunks: [], attempts: [] };
+    }
+
+    const [recordedResult, attemptsResult] = await Promise.all([
+        pool.query(
+            `SELECT upload_id, chunk_number
+            FROM upload_chunks
+            WHERE upload_id = ANY($1::uuid[])`,
+            [uploadIds]
+        ),
+        pool.query(
+            `SELECT upload_id, chunk_number, status, temp_path, lease_expires_at
+            FROM chunk_upload_attempts
+            WHERE upload_id = ANY($1::uuid[])`,
+            [uploadIds]
+        ),
+    ]);
+
+    return {
+        recordedChunks: recordedResult.rows,
+        attempts: attemptsResult.rows,
+    };
+};
+
+export const getActiveRecordedChunks = async () => {
+    const result = await pool.query(
+        `SELECT c.upload_id, c.chunk_number, c.size, c.storage_path
+        FROM upload_chunks c
+        JOIN uploads u ON u.id = c.upload_id
+        WHERE u.status IN ('initiated', 'in_progress')
+            AND c.status = 'uploaded'`
+    );
+    return result.rows;
+};
+
+export const removeMissingRecordedChunk = async (uploadId, chunkNumber) => {
+    const client = await beginTransaction();
+
+    try {
+        const upload = await lockUpload(client, uploadId);
+        if (!upload || (upload.status !== "initiated" && upload.status !== "in_progress")) {
+            await rollbackTransaction(client);
+            return false;
+        }
+
+        const result = await client.query(
+            `DELETE FROM upload_chunks
+            WHERE upload_id = $1 AND chunk_number = $2`,
+            [uploadId, chunkNumber]
+        );
+
+        await commitTransaction(client);
+        return result.rowCount > 0;
+    } catch (error) {
+        await rollbackTransaction(client);
+        throw error;
+    }
+};
+
+export const getCompletedChunkedUploads = async () => {
+    const result = await pool.query(
+        `SELECT id, storage_path, expected_size, expected_hash, total_size, actual_hash
+        FROM uploads
+        WHERE status = 'completed'
+            AND total_chunks IS NOT NULL`
+    );
+    return result.rows;
+};
+
+export const markUploadStorageMissing = async (uploadId) => {
+    const result = await pool.query(
+        `UPDATE uploads
+        SET status = 'storage_missing', updated_at = NOW()
+        WHERE id = $1 AND status = 'completed'`,
+        [uploadId]
+    );
+    return result.rowCount > 0;
 };

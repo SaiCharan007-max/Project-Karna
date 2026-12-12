@@ -1,50 +1,33 @@
-
 import { Worker } from "bullmq";
 
+import { verifyPendingChunks } from "../service/chunkVerification.service.js";
+import { cleanupTempFiles, recoverUploads } from "../service/chunkRecovery.service.js";
 import {
-    verifyPendingChunks,
-} from "../service/chunkVerification.service.js";
-
-import {
-    deleteExpiredChunkStreams,
-} from "../service/chunks.service.js";
-
-import {
+    CLEANUP_TEMP_FILES_JOB,
+    RECOVER_UPLOADS_JOB,
     VERIFY_CHUNKS_JOB,
-    CHUNK_MAINTENANCE_JOB,
 } from "../constants/chunkVerificationJobs.js";
-
-const connection = {
-    url: process.env.REDIS_URL,
-};
 
 const chunkVerificationWorker = new Worker(
     "chunk-verification",
     async (job) => {
-        // Normal job: verify chunks after upload.
-        if (job.name === VERIFY_CHUNKS_JOB) {
-            return verifyPendingChunks();
+        switch (job.name) {
+            case VERIFY_CHUNKS_JOB:
+                return verifyPendingChunks();
+            case RECOVER_UPLOADS_JOB:
+                return recoverUploads(job.data || {});
+            case CLEANUP_TEMP_FILES_JOB:
+                return cleanupTempFiles(job.data || {});
+            default:
+                throw new Error(`Unknown chunk job: ${job.name}`);
         }
-
-        // Periodic job: clean expired streams, then verify pending chunks.
-        if (job.name === CHUNK_MAINTENANCE_JOB) {
-            const expiredStreamsDeleted =
-                await deleteExpiredChunkStreams();
-
-            const verificationResults =
-                await verifyPendingChunks();
-
-            return {
-                expiredStreamsDeleted,
-                ...verificationResults,
-            };
-        }
-
-        throw new Error(`Unknown chunk verification job: ${job.name}`);
     },
     {
-        connection,
-    }
+        connection: {
+            url: process.env.REDIS_URL,
+        },
+        concurrency: 1,
+    },
 );
 
 chunkVerificationWorker.on("ready", () => {
@@ -52,7 +35,9 @@ chunkVerificationWorker.on("ready", () => {
 });
 
 chunkVerificationWorker.on("failed", (job, error) => {
-    console.error("Chunk verification job failed:", job?.id, error);
+    console.error("Chunk job failed:", job?.name, job?.id, error);
 });
 
 console.log("Chunk verification worker initialized");
+
+export default chunkVerificationWorker;
