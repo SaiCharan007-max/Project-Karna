@@ -99,7 +99,6 @@ export const uploadFile = async (req) => {
           transform(chunk, encoding, callback) {
             size += chunk.length;
             hash.update(chunk);
-            console.log(`Received ${size} bytes of data`);
             callback(null, chunk);
           },
         });

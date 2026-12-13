@@ -13,8 +13,8 @@ import { setUpSharedPoolSchema } from "./helpers/testDb.js";
 let db;
 let pool;
 let repo;
-let worker;
-let jobs;
+let verifier;
+let recovery;
 let workDir;
 let chunksRoot;
 let tempRoot;
@@ -24,8 +24,8 @@ before(async () => {
     db = await setUpSharedPoolSchema();
     pool = db.pool;
     repo = await import("../src/repositories/chunks.repository.js");
-    worker = await import("../src/service/chunkVerification.service.js");
-    jobs = await import("../src/constants/chunkVerificationJobs.js");
+    verifier = await import("../src/service/chunkVerification.service.js");
+    recovery = await import("../src/service/chunkRecovery.service.js");
 
     workDir = await fs.mkdtemp(path.join(os.tmpdir(), "karna-recovery-"));
     chunksRoot = path.join(workDir, "storage", "chunks");
@@ -59,7 +59,8 @@ const exists = (filePath) =>
         () => false,
     );
 
-const sweep = () => worker.processChunkVerificationJob({ name: jobs.CHUNK_MAINTENANCE_JOB });
+const runRecoverySweep = () => recovery.recoverUploads();
+const runCleanupSweep = (opts = { minAgeMs: 0 }) => recovery.cleanupTempFiles(opts);
 
 const newUpload = async (content) => {
     const upload = await repo.createResumableUpload(
@@ -130,7 +131,7 @@ test("abandoned stream: expired attempt and its temp file are removed by the swe
         [attemptId],
     );
 
-    await sweep();
+    await runRecoverySweep();
 
     assert.equal(await attemptRow(attemptId), null);
     assert.equal(await exists(tempPath), false);
@@ -142,7 +143,8 @@ test("a live stream is left alone by the sweep", async () => {
     const uploadId = await newUpload(content);
     const { attemptId, tempPath } = await streamingAttempt(uploadId, content);
 
-    await sweep();
+    await runRecoverySweep();
+    await runCleanupSweep();
 
     assert.equal((await attemptRow(attemptId)).status, "streaming");
     assert.equal(await exists(tempPath), true);
@@ -155,7 +157,7 @@ test("orphaned temp file (row already deleted) is removed; a file with a row is 
     const orphan = path.join(chunksRoot, uploadId, `0.${crypto.randomUUID()}.uploading`);
     await fs.writeFile(orphan, "left behind");
 
-    await sweep();
+    await runCleanupSweep();
 
     assert.equal(await exists(orphan), false);
     assert.equal(await exists(kept.tempPath), true);
@@ -171,7 +173,7 @@ test("lost job: a pending attempt with no job is verified by the next sweep", as
     const { attemptId } = await streamingAttempt(uploadId, content);
     await repo.markAttemptPendingVerification(attemptId);
 
-    const outcomes = await sweep();
+    const outcomes = await verifier.verifyPendingChunks();
 
     assert.equal(outcomes.verified, 1);
     assert.deepEqual(await repo.getChunkStates(uploadId), [
@@ -190,7 +192,7 @@ test("one stalled assembly that cannot be recovered does not block the others", 
     // A directory where the final file should be makes verifyFile fail with EISDIR.
     await fs.mkdir(path.join(finishedRoot, `${broken.uploadId}.bin`, "x"), { recursive: true });
 
-    await worker.recoverStaleAssemblies();
+    await recovery.recoverIncompleteAssemblies();
 
     assert.equal((await uploadRow(healthy.uploadId)).status, "in_progress");
 
@@ -203,14 +205,17 @@ test("one stalled assembly that cannot be recovered does not block the others", 
 test("recovery is idempotent: a second sweep finds nothing to do", async () => {
     const content = Buffer.from("assembled once");
     const { uploadId } = await stalledAssembly(content);
-    await fs.writeFile(path.join(finishedRoot, `${uploadId}.bin`), content);
+    const finalPath = path.join(finishedRoot, `${uploadId}.bin`);
+    await fs.writeFile(finalPath, content);
 
-    await worker.recoverStaleAssemblies();
+    await recovery.recoverIncompleteAssemblies();
     const first = await uploadRow(uploadId);
-    await worker.recoverStaleAssemblies();
+    await recovery.recoverIncompleteAssemblies();
     const second = await uploadRow(uploadId);
 
     assert.equal(first.status, "completed");
+    assert.equal(first.actual_hash, sha256(content));
+    assert.equal(sha256(await fs.readFile(finalPath)), sha256(content));
     assert.deepEqual(second, first);
 });
 
@@ -220,7 +225,7 @@ test("a stalled assembly whose final file is corrupt is reverted and the file re
     const finalPath = path.join(finishedRoot, `${uploadId}.bin`);
     await fs.writeFile(finalPath, "something else");
 
-    await worker.recoverStaleAssemblies();
+    await recovery.recoverIncompleteAssemblies();
 
     assert.equal((await uploadRow(uploadId)).status, "in_progress");
     assert.equal(await exists(finalPath), false);
@@ -232,31 +237,52 @@ test("a stalled assembly whose final file is corrupt is reverted and the file re
 
 test("chunk directories of completed or deleted uploads are removed; active ones are kept", async () => {
     const completed = await stalledAssembly(Buffer.from("done"));
-    await fs.writeFile(path.join(finishedRoot, `${completed.uploadId}.bin`), "done");
-    await worker.recoverStaleAssemblies();
+    const completedFile = path.join(finishedRoot, `${completed.uploadId}.bin`);
+    await fs.writeFile(completedFile, "done");
+    await recovery.recoverIncompleteAssemblies();
     assert.equal((await uploadRow(completed.uploadId)).status, "completed");
 
     const activeId = await newUpload(Buffer.from("active"));
+    const activePart = path.join(chunksRoot, activeId, "0.part");
+    await fs.mkdir(path.dirname(activePart), { recursive: true });
+    await fs.writeFile(activePart, "part");
+    const c = await repo.beginTransaction();
+    await repo.lockUpload(c, activeId);
+    await repo.insertVerifiedChunk(c, activeId, 0, 4, sha256(Buffer.from("part")), activePart);
+    await repo.updateUploadStatus(c, activeId, "in_progress");
+    await repo.commitTransaction(c);
+
     const deletedId = crypto.randomUUID();
 
-    for (const id of [completed.uploadId, activeId, deletedId]) {
+    for (const id of [completed.uploadId, deletedId]) {
         await fs.mkdir(path.join(chunksRoot, id), { recursive: true });
         await fs.writeFile(path.join(chunksRoot, id, "0.part"), "part");
     }
 
     await fs.mkdir(path.join(chunksRoot, "not-an-upload"), { recursive: true });
 
-    await sweep();
+    await runCleanupSweep();
 
     assert.equal(await exists(path.join(chunksRoot, completed.uploadId)), false);
     assert.equal(await exists(path.join(chunksRoot, deletedId)), false);
     assert.equal(await exists(path.join(chunksRoot, activeId, "0.part")), true);
     assert.equal(await exists(path.join(chunksRoot, "not-an-upload")), true);
+    assert.equal(sha256(await fs.readFile(completedFile)), sha256(Buffer.from("done")));
 });
 
-test("assembly temp files of fenced or finished assemblers are removed; the live one is kept", async () => {
+test("assembly and normal temp files of fenced or finished uploads are removed; active ones are kept", async () => {
     const live = await stalledAssembly(Buffer.from("live"));
     await pool.query(`UPDATE uploads SET updated_at = NOW() WHERE id = $1`, [live.uploadId]);
+
+    const filesRepo = await import("../src/repositories/files.repository.js");
+    const activeNormal = await filesRepo.uploadFile(
+        "active-normal.bin",
+        "application/octet-stream",
+        10,
+        sha256(Buffer.from("0123456789")),
+        crypto.randomUUID(),
+        ".bin",
+    );
 
     const liveFile = path.join(tempRoot, `${live.uploadId}.${live.token}.tmp`);
     const fencedFile = path.join(tempRoot, `${live.uploadId}.${crypto.randomUUID()}.tmp`);
@@ -264,16 +290,18 @@ test("assembly temp files of fenced or finished assemblers are removed; the live
         tempRoot,
         `${await newUpload(Buffer.from("x"))}.${crypto.randomUUID()}.tmp`,
     );
-    const normalUploadFile = path.join(tempRoot, `${crypto.randomUUID()}.tmp`);
+    const activeNormalFile = path.join(tempRoot, `${activeNormal.id}.tmp`);
+    const orphanNormalFile = path.join(tempRoot, `${crypto.randomUUID()}.tmp`);
 
-    for (const file of [liveFile, fencedFile, finishedFile, normalUploadFile]) {
+    for (const file of [liveFile, fencedFile, finishedFile, activeNormalFile, orphanNormalFile]) {
         await fs.writeFile(file, "data");
     }
 
-    await worker.cleanupOrphanedAssemblyFiles();
+    await runCleanupSweep();
 
     assert.equal(await exists(liveFile), true);
     assert.equal(await exists(fencedFile), false);
     assert.equal(await exists(finishedFile), false);
-    assert.equal(await exists(normalUploadFile), true, "normal uploads are not ours to clean");
+    assert.equal(await exists(activeNormalFile), true, "active normal uploads are protected");
+    assert.equal(await exists(orphanNormalFile), false, "orphaned normal temp files are cleaned");
 });

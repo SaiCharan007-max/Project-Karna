@@ -16,13 +16,15 @@ import { setUpSharedPoolSchema } from "./helpers/testDb.js";
 let db;
 let pool;
 let repo;
-let worker;
-let jobs;
+let verifier;
+let recovery;
 let queue;
 let server;
 let baseUrl;
 let workDir;
 let CHUNK_SIZE;
+let FILE;
+let METADATA;
 
 before(async () => {
     // Must be set before the queue module is imported.
@@ -36,11 +38,20 @@ before(async () => {
     process.chdir(workDir);
 
     repo = await import("../src/repositories/chunks.repository.js");
-    worker = await import("../src/service/chunkVerification.service.js");
-    jobs = await import("../src/constants/chunkVerificationJobs.js");
+    verifier = await import("../src/service/chunkVerification.service.js");
+    recovery = await import("../src/service/chunkRecovery.service.js");
     ({ chunkVerificationQueue: queue } = await import("../src/queues/chunkVerification.queue.js"));
     ({ default: CHUNK_SIZE } = await import("../src/constants/chunkSize.js"));
     const { default: app } = await import("../src/app.js");
+
+    // 2 full 64 MiB chunks + a short trailing chunk so multi-chunk behavior matches production CHUNK_SIZE.
+    FILE = crypto.randomBytes(2 * CHUNK_SIZE + 123_457);
+    METADATA = {
+        fileName: "holiday.mkv",
+        mimeType: "video/x-matroska",
+        expectedSize: FILE.length,
+        expectedHash: sha256(FILE),
+    };
 
     server = app.listen(0);
     await new Promise((resolve) => server.once("listening", resolve));
@@ -91,12 +102,14 @@ const getStatus = async (uploadId) => {
 const complete = (uploadId) =>
     api(`/files/uploads/${uploadId}/complete`, { method: "POST" });
 
-// What the BullMQ worker does for a "verify-chunks" job.
-const runVerification = () =>
-    worker.processChunkVerificationJob({ name: jobs.VERIFY_CHUNKS_JOB });
+// What the BullMQ worker does for "verify-chunks" and "recover-uploads"/"cleanup-temp-files" jobs.
+const runVerification = () => verifier.verifyPendingChunks();
 
-const runMaintenance = () =>
-    worker.processChunkVerificationJob({ name: jobs.CHUNK_MAINTENANCE_JOB });
+const runMaintenance = async () => {
+    const result = await recovery.recoverUploads();
+    await recovery.cleanupTempFiles({ minAgeMs: 0 });
+    return result;
+};
 
 const chunkOf = (file, chunkNumber) =>
     file.subarray(chunkNumber * CHUNK_SIZE, (chunkNumber + 1) * CHUNK_SIZE);
@@ -162,15 +175,7 @@ const newSession = async (file, { expectedHash = sha256(file), fileName = "video
 // Main workflow (tests share this state and run in order)
 // ------------------------------------------------------------
 
-// 2 full chunks and a short last chunk.
-const FILE = crypto.randomBytes(2 * 5 * 1024 * 1024 + 123_457);
 const KEY = crypto.randomUUID();
-const METADATA = {
-    fileName: "holiday.mkv",
-    mimeType: "video/x-matroska",
-    expectedSize: FILE.length,
-    expectedHash: sha256(FILE),
-};
 let uploadId;
 
 test("initialize: creates a session, is idempotent, rejects key reuse and bad input", async () => {
@@ -446,7 +451,7 @@ test("recovery: a retry takes over a chunk whose previous request died mid-strea
     assert.equal((await complete(session.uploadId)).status, 200);
 });
 
-test("recovery: an assembly interrupted by a crash is reset by the sweep and completes on retry", async () => {
+test("recovery: an assembly interrupted by a crash is recovered by the sweep and idempotent on retry", async () => {
     const file = crypto.randomBytes(3000);
     const { uploadId: id } = await uploadSmallFile(file);
 
@@ -456,7 +461,8 @@ test("recovery: an assembly interrupted by a crash is reset by the sweep and com
     const token = await repo.beginAssembly(client, id);
     await repo.commitTransaction(client);
     await fs.mkdir(path.join(workDir, "storage", "temp"), { recursive: true });
-    await fs.writeFile(path.join(workDir, "storage", "temp", `${id}.${token}.tmp`), "partial");
+    const staleTmpPath = path.join(workDir, "storage", "temp", `${id}.${token}.tmp`);
+    await fs.writeFile(staleTmpPath, "partial");
     await pool.query(
         `UPDATE uploads SET updated_at = NOW() - INTERVAL '3 minutes' WHERE id = $1`,
         [id],
@@ -466,7 +472,8 @@ test("recovery: an assembly interrupted by a crash is reset by the sweep and com
     assert.equal(stuck.status, 409, "completion refuses while assembling");
 
     await runMaintenance();
-    assert.equal((await getStatus(id)).status, "in_progress");
+    assert.equal((await getStatus(id)).status, "completed");
+    assert.equal(await exists(staleTmpPath), false, "crashed assembler temp file is removed");
 
     const retried = await complete(id);
     assert.equal(retried.status, 200);

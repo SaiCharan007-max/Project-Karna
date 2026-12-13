@@ -14,6 +14,7 @@ let db;
 let pool;
 let repo;
 let worker;
+let recovery;
 let workDir;
 
 before(async () => {
@@ -21,6 +22,7 @@ before(async () => {
     pool = db.pool;
     repo = await import("../src/repositories/chunks.repository.js");
     worker = await import("../src/service/chunkVerification.service.js");
+    recovery = await import("../src/service/chunkRecovery.service.js");
 
     // Recovery builds paths from process.cwd(); keep them out of the real storage/.
     workDir = await fs.mkdtemp(path.join(os.tmpdir(), "karna-test-"));
@@ -410,21 +412,17 @@ const stalledAssembly = async (content) => {
 const uploadStatus = async (uploadId) =>
     (await pool.query(`SELECT status FROM uploads WHERE id = $1`, [uploadId])).rows[0].status;
 
-test("verify-chunks jobs only verify; the scheduled sweep also recovers", async () => {
-    const { VERIFY_CHUNKS_JOB, CHUNK_MAINTENANCE_JOB } = await import(
-        "../src/constants/chunkVerificationJobs.js"
-    );
-
+test("verify-chunks jobs only verify; recover-uploads also recovers stalled assemblies", async () => {
     const content = Buffer.from("routed chunk");
     const uploadId = await newUpload(content);
     await pendingAttempt(uploadId, content);
     const stalled = await stalledAssembly(Buffer.from("stalled"));
 
-    const verifyResult = await worker.processChunkVerificationJob({ name: VERIFY_CHUNKS_JOB });
+    const verifyResult = await worker.verifyPendingChunks();
     assert.equal(verifyResult.verified, 1);
-    assert.equal(await uploadStatus(stalled.uploadId), "assembling", "no recovery in a verify job");
+    assert.equal(await uploadStatus(stalled.uploadId), "assembling", "no recovery during chunk verification");
 
-    await worker.processChunkVerificationJob({ name: CHUNK_MAINTENANCE_JOB });
+    await recovery.recoverUploads();
     assert.equal(await uploadStatus(stalled.uploadId), "in_progress");
 });
 
@@ -438,7 +436,7 @@ test("recovery reverts a stalled assembly and removes the stalled assembler's te
     const tempPath = path.join(workDir, "storage", "temp", `${uploadId}.${token}.tmp`);
     await fs.writeFile(tempPath, "partial");
 
-    await worker.recoverStaleAssemblies();
+    await recovery.recoverIncompleteAssemblies();
 
     const row = (await pool.query(`SELECT * FROM uploads WHERE id = $1`, [uploadId])).rows[0];
     assert.equal(row.status, "in_progress");
@@ -453,10 +451,11 @@ test("recovery completes a stalled assembly whose final file is valid", async ()
     const finalPath = path.join(workDir, "storage", "finished", `${uploadId}.bin`);
     await fs.writeFile(finalPath, content);
 
-    await worker.recoverStaleAssemblies();
+    await recovery.recoverIncompleteAssemblies();
 
     const row = (await pool.query(`SELECT * FROM uploads WHERE id = $1`, [uploadId])).rows[0];
     assert.equal(row.status, "completed");
     assert.equal(row.storage_path, finalPath);
+    assert.equal(row.actual_hash, sha256(content));
     assert.equal(row.assembly_token, null);
 });

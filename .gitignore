@@ -4,3 +4,13 @@ Notes/
 /server/storage/temp/
 /server/storage/finished/
 /server/storage/chunks/
+
+# KARNA local benchmarking
+.karna-local/
+benchmark-results/
+test-uploads/
+
+# Benchmark output
+*.benchmark.csv
+*.benchmark.json
+*.benchmark.log

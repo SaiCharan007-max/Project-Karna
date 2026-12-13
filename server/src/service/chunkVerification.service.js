@@ -52,11 +52,17 @@ const inspectChunkFile = async (attempt) => {
     };
 };
 
+
 const finalizeAttempt = async (attempt, verdict) => {
     const client = await chunkRepository.beginTransaction();
 
+    let cleanupPaths = [];
+
     try {
-        const upload = await chunkRepository.lockUpload(client, attempt.upload_id);
+        const upload = await chunkRepository.lockUpload(
+            client,
+            attempt.upload_id,
+        );
 
         // Fencing: verify this worker still owns the attempt claim.
         const stillOwnsAttempt =
@@ -82,10 +88,31 @@ const finalizeAttempt = async (attempt, verdict) => {
         const finalChunkPath = getChunkPath(attempt);
 
         if (!verdict.valid) {
-            await fs.promises.rm(attempt.temp_path, { force: true });
-            await fs.promises.rm(finalChunkPath, { recursive: true, force: true });
-            await chunkRepository.deleteChunkAttempt(attempt.id, client);
+            await chunkRepository.deleteChunkAttempt(
+                attempt.id,
+                client,
+            );
+
+            cleanupPaths = [
+                attempt.temp_path,
+                finalChunkPath,
+            ];
+
             await chunkRepository.commitTransaction(client);
+
+            // Filesystem cleanup happens after the DB transaction.
+            for (const filePath of cleanupPaths) {
+                try {
+                    await fs.promises.rm(filePath, { force: true });
+                } catch (error) {
+                    console.error(
+                        "Failed to clean up rejected chunk file:",
+                        filePath,
+                        error.message,
+                    );
+                }
+            }
+
             return "rejected";
         }
 
@@ -99,11 +126,22 @@ const finalizeAttempt = async (attempt, verdict) => {
         );
 
         if (!verdict.alreadyRenamed) {
-            await fs.promises.rename(attempt.temp_path, finalChunkPath);
+            await fs.promises.rename(
+                attempt.temp_path,
+                finalChunkPath,
+            );
         }
 
-        await chunkRepository.deleteChunkAttempt(attempt.id, client);
-        await chunkRepository.touchUploadUpdatedAt(client, attempt.upload_id);
+        await chunkRepository.deleteChunkAttempt(
+            attempt.id,
+            client,
+        );
+
+        await chunkRepository.touchUploadUpdatedAt(
+            client,
+            attempt.upload_id,
+        );
+
         await chunkRepository.commitTransaction(client);
 
         return "verified";
@@ -112,6 +150,7 @@ const finalizeAttempt = async (attempt, verdict) => {
         throw error;
     }
 };
+
 
 export const verifyChunkAttempt = async (attempt) => {
     if (Number(attempt.verification_attempts) > MAX_VERIFICATION_ATTEMPTS) {
