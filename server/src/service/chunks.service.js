@@ -5,18 +5,19 @@ import crypto from "node:crypto";
 import { Transform } from "node:stream";
 
 import * as chunkRepository from "../repositories/chunks.repository.js";
-import { chunkVerificationQueue } from "../queues/chunkVerification.queue.js";
+import { enqueueChunkVerification } from "../queues/chunkVerification.queue.js";
 import AppError from "../utils/AppError.js";
 import CHUNK_SIZE from "../constants/chunkSize.js";
-import { VERIFY_CHUNKS_JOB } from "../constants/chunkVerificationJobs.js";
 
 const UUID_PATTERN =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// Leases in chunks.repository.js last 2 minutes; renew well before that.
+// Leases in chunks.repository.js last 2 minutes; renew every 30s and allow up
+// to 2 transient DB errors before aborting (well before 120s expiry).
 const LEASE_RENEW_INTERVAL_MS = 30 * 1000;
+const MAX_CONSECUTIVE_HEARTBEAT_ERRORS = 2;
 
-export const initializeUpload = async (idempotencyKey, metadata) => {
+export const initializeUpload = async (idempotencyKey, metadata, ownerId = null) => {
     const {
         fileName,
         mimeType = null,
@@ -45,7 +46,7 @@ export const initializeUpload = async (idempotencyKey, metadata) => {
     }
 
     const normalizedHash = expectedHash.toLowerCase();
-    const extension = path.extname(fileName).toLowerCase();
+    const extension = path.extname(fileName).toLowerCase().slice(0, 20);
     const totalChunks = Math.ceil(expectedSize / CHUNK_SIZE);
 
     const upload = await chunkRepository.createResumableUpload(
@@ -57,6 +58,7 @@ export const initializeUpload = async (idempotencyKey, metadata) => {
         extension,
         CHUNK_SIZE,
         totalChunks,
+        ownerId,
     );
 
     if (upload) {
@@ -79,6 +81,7 @@ export const initializeUpload = async (idempotencyKey, metadata) => {
     }
 
     const isSameUpload =
+        existingUpload.owner_id === ownerId &&
         existingUpload.total_chunks !== null &&
         existingUpload.original_name === fileName &&
         existingUpload.mime_type === mimeType &&
@@ -100,7 +103,7 @@ export const initializeUpload = async (idempotencyKey, metadata) => {
     };
 };
 
-export const uploadChunk = async (req, fileId, chunkId) => {
+export const uploadChunk = async (req, fileId, chunkId, ownerId = null) => {
     if (!UUID_PATTERN.test(fileId)) {
         throw new AppError("Invalid upload ID", 400);
     }
@@ -139,7 +142,7 @@ export const uploadChunk = async (req, fileId, chunkId) => {
     try {
         const upload = await chunkRepository.lockUpload(client, fileId);
 
-        if (!upload) {
+        if (!upload || (ownerId && upload.owner_id !== ownerId)) {
             throw new AppError("Upload not found", 404);
         }
 
@@ -222,26 +225,41 @@ export const uploadChunk = async (req, fileId, chunkId) => {
         },
     });
 
-    // Keep the lease alive while bytes arrive, so recovery never deletes
-    // a file that is still being written. If a renewal fails, recovery may
-    // remove this attempt at any moment, so stop the upload instead of
-    // continuing without a lease.
+    // Keep the lease alive while bytes arrive, so recovery never deletes a file
+    // that is still being written. Cancel via AbortController if ownership is
+    // lost or repeated DB renewals fail.
+    const abortController = new AbortController();
+    let heartbeatStopped = false;
+    let failedRenewals = 0;
     const heartbeat = setInterval(async () => {
-        let renewed = false;
-
         try {
-            renewed = await chunkRepository.renewStreamingLease(attemptId);
+            const renewed = await chunkRepository.renewStreamingLease(attemptId);
+            if (heartbeatStopped) return;
+            if (!renewed) {
+                stopHeartbeat();
+                abortController.abort(
+                    new AppError("Chunk upload lease was lost; please retry the chunk", 409),
+                );
+                return;
+            }
+            failedRenewals = 0;
         } catch (error) {
-            console.error("Failed to renew chunk lease:", attemptId, error);
-        }
-
-        if (!renewed) {
-            clearInterval(heartbeat);
-            sizeLimiter.destroy(
-                new AppError("Chunk upload lease was lost; please retry the chunk", 409),
-            );
+            if (heartbeatStopped) return;
+            failedRenewals += 1;
+            console.error("Failed to renew chunk lease:", attemptId, error.message);
+            if (failedRenewals > MAX_CONSECUTIVE_HEARTBEAT_ERRORS) {
+                stopHeartbeat();
+                abortController.abort(
+                    new AppError("Chunk upload lease could not be confirmed; please retry the chunk", 409),
+                );
+            }
         }
     }, LEASE_RENEW_INTERVAL_MS);
+    heartbeat.unref?.();
+    const stopHeartbeat = () => {
+        heartbeatStopped = true;
+        clearInterval(heartbeat);
+    };
 
     try {
         await fs.promises.mkdir(uploadDirectory, { recursive: true });
@@ -250,15 +268,20 @@ export const uploadChunk = async (req, fileId, chunkId) => {
             req,
             sizeLimiter,
             fs.createWriteStream(tempPath, { flags: "wx" }),
+            { signal: abortController.signal },
         );
     } catch (error) {
+        stopHeartbeat();
         // Clean up, but never let a cleanup failure hide the original error.
         // If cleanup fails, the expired lease lets recovery remove both later.
         await fs.promises.rm(tempPath, { force: true }).catch(() => { });
         await chunkRepository.deleteChunkAttempt(attemptId).catch(() => { });
+        if (error.name === "AbortError" && abortController.signal.aborted) {
+            throw abortController.signal.reason;
+        }
         throw error;
     } finally {
-        clearInterval(heartbeat);
+        stopHeartbeat();
     }
 
     let pendingAttempt;
@@ -284,12 +307,10 @@ export const uploadChunk = async (req, fileId, chunkId) => {
         throw new AppError("Chunk upload timed out; please retry the chunk", 409);
     }
 
-    // If this fails the attempt is still pending, and the scheduled sweep verifies it.
-    try {
-        await chunkVerificationQueue.add(VERIFY_CHUNKS_JOB, {});
-    } catch (error) {
-        console.error("Failed to enqueue chunk verification:", error);
-    }
+    // PostgreSQL already committed pending_verification; enqueueing is a fast
+    // wake-up optimization. If Redis is unavailable, return 202 and let scheduler
+    // reconciliation recover the pending attempt once Redis is ready.
+    await enqueueChunkVerification({ uploadId: fileId, chunkNumber, attemptId });
 
     return {
         uploadId: fileId,
@@ -298,14 +319,14 @@ export const uploadChunk = async (req, fileId, chunkId) => {
     };
 };
 
-export const getUploadStatus = async (fileId) => {
+export const getUploadStatus = async (fileId, ownerId = null) => {
     if (!UUID_PATTERN.test(fileId)) {
         throw new AppError("Invalid upload ID", 400);
     }
 
     const upload = await chunkRepository.getFileInfo(fileId);
 
-    if (!upload) {
+    if (!upload || (ownerId && upload.owner_id !== ownerId)) {
         throw new AppError("Upload not found", 404);
     }
 
@@ -357,10 +378,12 @@ export const getUploadStatus = async (fileId) => {
     };
 };
 
-export const completeUpload = async (fileId) => {
+export const completeUpload = async (fileId, options = {}) => {
     if (!UUID_PATTERN.test(fileId)) {
         throw new AppError("Invalid upload ID", 400);
     }
+
+    const { ownerId = null } = options;
 
     let upload;
     let recordedChunks;
@@ -373,7 +396,7 @@ export const completeUpload = async (fileId) => {
     try {
         upload = await chunkRepository.lockUpload(client, fileId);
 
-        if (!upload) {
+        if (!upload || (ownerId && upload.owner_id !== ownerId)) {
             throw new AppError("Upload not found", 404);
         }
 
@@ -472,26 +495,42 @@ export const completeUpload = async (fileId) => {
         `${fileId}${upload.extension}`,
     );
 
-    // Lets recovery tell a live assembly from a crashed one. If a renewal fails,
-    // recovery may take over at any moment, so stop assembling instead of
-    // continuing without ownership (same rule as the chunk streaming lease).
+    // Keep updated_at fresh while assembling so recovery knows it is alive.
+    const heartbeatIntervalMs = options.heartbeatIntervalMs ?? LEASE_RENEW_INTERVAL_MS;
+    const maxHeartbeatErrors = options.maxHeartbeatErrors ?? MAX_CONSECUTIVE_HEARTBEAT_ERRORS;
+
     const abortController = new AbortController();
+    let heartbeatStopped = false;
+    let failedRenewals = 0;
     const heartbeat = setInterval(async () => {
-        let renewed = false;
-
         try {
-            renewed = await chunkRepository.touchAssemblingUpload(fileId, assemblyToken);
+            const renewed = await chunkRepository.touchAssemblingUpload(fileId, assemblyToken);
+            if (heartbeatStopped) return;
+            if (!renewed) {
+                stopHeartbeat();
+                abortController.abort(
+                    new AppError("Upload completion lost its lease; please retry", 409),
+                );
+                return;
+            }
+            failedRenewals = 0;
         } catch (error) {
-            console.error("Failed to renew assembly heartbeat:", fileId, error);
+            if (heartbeatStopped) return;
+            failedRenewals += 1;
+            console.error("Failed to renew assembly heartbeat:", fileId, error.message);
+            if (failedRenewals > maxHeartbeatErrors) {
+                stopHeartbeat();
+                abortController.abort(
+                    new AppError("Upload completion lease could not be confirmed; please retry", 409),
+                );
+            }
         }
-
-        if (!renewed) {
-            clearInterval(heartbeat);
-            abortController.abort(
-                new AppError("Upload completion lost its lease; please retry", 409),
-            );
-        }
-    }, LEASE_RENEW_INTERVAL_MS);
+    }, heartbeatIntervalMs);
+    heartbeat.unref?.();
+    const stopHeartbeat = () => {
+        heartbeatStopped = true;
+        clearInterval(heartbeat);
+    };
 
     // Set when stored parts turn out to be missing or damaged. Those chunks are
     // un-recorded so the client can re-send them, instead of every retry of the
@@ -584,21 +623,52 @@ export const completeUpload = async (fileId) => {
             );
         }
 
-        await fs.promises.rename(tempPath, finalPath);
+        if (abortController.signal.aborted) {
+            throw abortController.signal.reason;
+        }
 
-        const completed = await chunkRepository.completeAssembledUpload(
-            fileId,
-            assemblyToken,
-            finalPath,
-            size,
-            actualHash,
-        );
+        // Revalidate assembly ownership under the upload row lock immediately
+        // before renaming into finished/, preventing a fenced assembler from
+        // overwriting recovery's output or resurrecting a deleted file.
+        const commitClient = await chunkRepository.beginTransaction();
+        try {
+            const lockedUpload = await chunkRepository.lockUpload(commitClient, fileId);
+            stopHeartbeat();
 
-        if (!completed) {
-            // Recovery decided this assembly had crashed and took it over.
-            throw new AppError("Upload completion was interrupted; please retry", 409);
+            if (abortController.signal.aborted) {
+                throw abortController.signal.reason;
+            }
+
+            if (
+                !lockedUpload ||
+                lockedUpload.status !== "assembling" ||
+                lockedUpload.assembly_token !== assemblyToken
+            ) {
+                throw new AppError("Upload completion was interrupted; please retry", 409);
+            }
+
+            await fs.promises.rename(tempPath, finalPath);
+
+            const completed = await chunkRepository.completeAssembledUpload(
+                fileId,
+                assemblyToken,
+                finalPath,
+                size,
+                actualHash,
+                commitClient,
+            );
+
+            if (!completed) {
+                throw new AppError("Upload completion was interrupted; please retry", 409);
+            }
+
+            await chunkRepository.commitTransaction(commitClient);
+        } catch (error) {
+            await chunkRepository.rollbackTransaction(commitClient);
+            throw error;
         }
     } catch (error) {
+        stopHeartbeat();
         // Keep the verified .part files so the client can retry completion.
         await fs.promises.rm(tempPath, { force: true }).catch(() => { });
 
@@ -616,10 +686,8 @@ export const completeUpload = async (fileId) => {
                 await fs.promises.rm(row.storage_path, { force: true }).catch(() => { });
             }
 
-            await chunkRepository.revertAssemblingUpload(fileId, assemblyToken).catch(() => { });
-            clearInterval(heartbeat);
-
             if (discarded.length > 0) {
+                await chunkRepository.revertAssemblingUpload(fileId, assemblyToken);
                 return {
                     ready: false,
                     message: "Some chunks were missing or damaged in storage; re-send them and retry",
@@ -631,6 +699,7 @@ export const completeUpload = async (fileId) => {
                 };
             }
 
+            await chunkRepository.revertAssemblingUpload(fileId, assemblyToken).catch(() => { });
             throw error;
         }
 
@@ -643,7 +712,7 @@ export const completeUpload = async (fileId) => {
 
         throw error;
     } finally {
-        clearInterval(heartbeat);
+        stopHeartbeat();
     }
 
     // The assembled file is verified and recorded, so the parts are no longer needed.
@@ -662,29 +731,4 @@ export const completeUpload = async (fileId) => {
         uploadId: fileId,
         status: "completed",
     };
-};
-
-
-export const deleteExpiredChunkStreams = async () => {
-    const attempts = await chunkRepository.getExpiredChunkStreams();
-
-    let deleted = 0;
-
-    for (const attempt of attempts) {
-        try {
-            await fs.promises.rm(attempt.temp_path, { force: true });
-
-            await chunkRepository.deleteExpiredStreamAttempt(attempt.id);
-
-            deleted++;
-        } catch (error) {
-            console.error(
-                "Failed to clean expired chunk stream:",
-                attempt.temp_path,
-                error
-            );
-        }
-    }
-
-    return deleted;
 };

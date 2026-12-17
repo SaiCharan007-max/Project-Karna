@@ -28,6 +28,13 @@ export const migration002File = path.join(
     "migrations",
     "002_chunk_verification_attempts.sql",
 );
+export const migration003File = path.join(
+    serverRoot,
+    "src",
+    "database",
+    "migrations",
+    "003_upload_owner_id.sql",
+);
 export const preMigrationSchemaFile = path.join(
     serverRoot,
     "tests",

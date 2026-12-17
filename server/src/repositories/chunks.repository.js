@@ -18,6 +18,7 @@ export const createResumableUpload = async (
     extension,
     chunkSize,
     totalChunks,
+    ownerId = null,
 ) => {
     const result = await pool.query(
         `INSERT INTO uploads (
@@ -30,9 +31,10 @@ export const createResumableUpload = async (
             extension,
             chunk_size,
             total_chunks,
+            owner_id,
             updated_at
         )
-        VALUES ($1, $2, $3, $4, 'initiated', $5, $6, $7, $8, NOW())
+        VALUES ($1, $2, $3, $4, 'initiated', $5, $6, $7, $8, $9, NOW())
         ON CONFLICT (idempotency_key) DO NOTHING
         RETURNING id, status, chunk_size, total_chunks`,
         [
@@ -44,6 +46,7 @@ export const createResumableUpload = async (
             extension,
             chunkSize,
             totalChunks,
+            ownerId,
         ]
     );
 
@@ -54,6 +57,7 @@ export const getResumableUploadByIdempotencyKey = async (idempotencyKey) => {
     const result = await pool.query(
         `SELECT
             id,
+            owner_id,
             original_name,
             mime_type,
             expected_size,
@@ -142,7 +146,9 @@ export const lockUpload = async (client, uploadId) => {
     const result = await client.query(
         `SELECT
             id,
+            owner_id,
             status,
+            assembly_token,
             extension,
             expected_size,
             expected_hash,
@@ -389,31 +395,6 @@ export const insertVerifiedChunk = async (
     );
 };
 
-// Deletes streaming attempts whose request stopped renewing its lease
-// (crashed process or dead connection) and returns their temp files.
-export const getExpiredChunkStreams = async () => {
-    const result = await pool.query(
-        `
-        SELECT id, temp_path
-        FROM chunk_upload_attempts
-        WHERE status = 'streaming'
-          AND lease_expires_at < NOW();
-        `
-    );
-
-    return result.rows;
-};
-
-export const deleteExpiredStreamAttempt = async (id) => {
-    await pool.query(
-        `
-        DELETE FROM chunk_upload_attempts
-        WHERE id = $1;
-        `,
-        [id]
-    );
-};
-
 export const deleteExpiredStreamingAttempts = async () => {
     const result = await pool.query(
         `DELETE FROM chunk_upload_attempts
@@ -469,8 +450,9 @@ export const completeAssembledUpload = async (
     storagePath,
     size,
     hash,
+    client = pool,
 ) => {
-    const result = await pool.query(
+    const result = await client.query(
         `UPDATE uploads
         SET
             storage_path = $3,
@@ -532,7 +514,7 @@ export const discardRecordedChunks = async (uploadId, assemblyToken, chunkNumber
 // Back to in_progress so the client can retry completion; .part files are kept.
 // Does nothing if this assembler no longer owns the upload.
 export const revertAssemblingUpload = async (uploadId, assemblyToken) => {
-    await pool.query(
+    const result = await pool.query(
         `UPDATE uploads
         SET status = 'in_progress', assembly_token = NULL, updated_at = NOW()
         WHERE id = $1
@@ -540,6 +522,8 @@ export const revertAssemblingUpload = async (uploadId, assemblyToken) => {
             AND assembly_token = $2`,
         [uploadId, assemblyToken]
     );
+
+    return result.rowCount > 0;
 };
 
 // Assemblies whose heartbeat stopped for 2 minutes are assumed crashed.

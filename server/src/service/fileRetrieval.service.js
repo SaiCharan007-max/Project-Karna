@@ -51,7 +51,7 @@ const toFileDto = (row) => ({
     updatedAt: row.updated_at,
 });
 
-export const listFiles = async (query = {}) => {
+export const listFiles = async (query = {}, ownerId = null) => {
     const search = typeof query.q === "string" ? query.q.slice(0, 200) : "";
     const sortBy = ALLOWED_SORT_BY.has(query.sortBy) ? query.sortBy : "date";
     const sortOrder = ALLOWED_SORT_ORDER.has(query.sortOrder) ? query.sortOrder : "desc";
@@ -63,8 +63,8 @@ export const listFiles = async (query = {}) => {
     const offset = Number.isInteger(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
 
     const [{ rows, total }, usage] = await Promise.all([
-        fileRetrievalRepo.listFiles({ search, sortBy, sortOrder, status, limit, offset }),
-        fileRetrievalRepo.getStorageUsage(),
+        fileRetrievalRepo.listFiles({ ownerId, search, sortBy, sortOrder, status, limit, offset }),
+        fileRetrievalRepo.getStorageUsage(ownerId),
     ]);
 
     return {
@@ -82,8 +82,8 @@ export const listFiles = async (query = {}) => {
     };
 };
 
-export const getStorageUsage = async () => {
-    const usage = await fileRetrievalRepo.getStorageUsage();
+export const getStorageUsage = async (ownerId = null) => {
+    const usage = await fileRetrievalRepo.getStorageUsage(ownerId);
     return {
         usedBytes: Number(usage.used_bytes),
         completedFiles: usage.completed_files,
@@ -93,18 +93,18 @@ export const getStorageUsage = async () => {
     };
 };
 
-export const getFileMetadata = async (fileId) => {
+export const getFileMetadata = async (fileId, ownerId = null) => {
     assertValidId(fileId);
-    const row = await fileRetrievalRepo.getFileById(fileId);
+    const row = await fileRetrievalRepo.getFileById(fileId, ownerId);
     if (!row) {
         throw new AppError("File not found", 404);
     }
     return toFileDto(row);
 };
 
-export const getFileById = async (fileId) => {
+export const getFileById = async (fileId, ownerId = null) => {
     assertValidId(fileId);
-    const fileData = await fileRetrievalRepo.getFileById(fileId);
+    const fileData = await fileRetrievalRepo.getFileById(fileId, ownerId);
 
     if (!fileData) {
         throw new AppError("File not found", 404);
@@ -142,7 +142,7 @@ export const getFileById = async (fileId) => {
         stats = await fs.promises.stat(resolvedPath);
     } catch (error) {
         if (error.code === "ENOENT") {
-            await fileRetrievalRepo.markStorageMissing(fileId).catch(() => {});
+            await fileRetrievalRepo.markStorageMissing(fileId, ownerId).catch(() => {});
             throw new AppError("File is no longer available", 404);
         }
         throw error;
@@ -160,7 +160,7 @@ export const getFileById = async (fileId) => {
     };
 };
 
-export const renameFile = async (fileId, name) => {
+export const renameFile = async (fileId, name, ownerId = null) => {
     assertValidId(fileId);
 
     if (typeof name !== "string") {
@@ -178,7 +178,7 @@ export const renameFile = async (fileId, name) => {
         throw new AppError("Filename cannot be empty or contain slashes", 400);
     }
 
-    const existing = await fileRetrievalRepo.getFileById(fileId);
+    const existing = await fileRetrievalRepo.getFileById(fileId, ownerId);
     if (!existing) {
         throw new AppError("File not found", 404);
     }
@@ -188,7 +188,7 @@ export const renameFile = async (fileId, name) => {
     }
 
     const extension = path.extname(trimmed).toLowerCase().slice(0, 20);
-    const updated = await fileRetrievalRepo.renameFile(fileId, trimmed, extension);
+    const updated = await fileRetrievalRepo.renameFile(fileId, trimmed, extension, ownerId);
     if (!updated) {
         throw new AppError("File could not be renamed right now", 409);
     }
@@ -209,12 +209,12 @@ const removeFileIfInsideStorage = async (targetPath) => {
     }
 };
 
-export const deleteFile = async (fileId) => {
+export const deleteFile = async (fileId, ownerId = null) => {
     assertValidId(fileId);
     const client = await fileRetrievalRepo.beginTransaction();
 
     try {
-        const upload = await fileRetrievalRepo.lockUploadForDelete(client, fileId);
+        const upload = await fileRetrievalRepo.lockUploadForDelete(client, fileId, ownerId);
         if (!upload) {
             throw new AppError("File not found", 404);
         }
@@ -223,7 +223,7 @@ export const deleteFile = async (fileId) => {
             throw new AppError("Cannot delete a file while assembly is in progress", 409);
         }
 
-        await fileRetrievalRepo.deleteUploadRow(client, fileId);
+        await fileRetrievalRepo.deleteUploadRow(client, fileId, ownerId);
 
         // Remove physical storage files while holding the DB lock so filesystem errors
         // roll back the DB delete cleanly instead of leaving orphaned files behind.

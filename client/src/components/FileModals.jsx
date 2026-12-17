@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getFileContentUrl, getFileMetadata } from "../api/uploadsApi.js";
+import { fetchFileBlobUrl, fetchFileForDownload, getFileMetadata } from "../api/uploadsApi.js";
 import {
   STATUS_META,
   formatBytes,
@@ -25,12 +25,13 @@ function useEscapeClose(active, onClose, disabled = false) {
 export function FilePreviewModal({ file, onClose, onDownload, onInspect }) {
   const [textContent, setTextContent] = useState(null);
   const [textError, setTextError] = useState("");
+  const [mediaUrl, setMediaUrl] = useState("");
   const [mediaError, setMediaError] = useState("");
 
   useEscapeClose(Boolean(file), onClose);
 
   const kind = file ? getFileKind(file) : "file";
-  const inlineUrl = file ? getFileContentUrl(file.id, { inline: true }) : "";
+  const isMediaKind = kind === "image" || kind === "pdf" || kind === "video" || kind === "audio";
 
   useEffect(() => {
     if (!file || file.status !== "completed" || kind !== "text") {
@@ -48,14 +49,8 @@ export function FilePreviewModal({ file, onClose, onDownload, onInspect }) {
     setTextContent(null);
     setTextError("");
 
-    fetch(inlineUrl, { signal: controller.signal })
-      .then(async (res) => {
-        if (!res.ok) {
-          const payload = await res.json().catch(() => ({}));
-          throw new Error(payload?.message || "Failed to load file preview");
-        }
-        return res.text();
-      })
+    fetchFileForDownload(file.id, { signal: controller.signal })
+      .then((res) => res.text())
       .then(setTextContent)
       .catch((err) => {
         if (err.name !== "AbortError") {
@@ -64,11 +59,37 @@ export function FilePreviewModal({ file, onClose, onDownload, onInspect }) {
       });
 
     return () => controller.abort();
-  }, [file, kind, inlineUrl]);
+  }, [file, kind]);
 
   useEffect(() => {
+    setMediaUrl("");
     setMediaError("");
-  }, [file?.id]);
+
+    if (!file || file.status !== "completed" || !isMediaKind) {
+      return undefined;
+    }
+
+    let objectUrl = "";
+    const controller = new AbortController();
+
+    fetchFileBlobUrl(file.id, { inline: true, signal: controller.signal })
+      .then((url) => {
+        objectUrl = url;
+        setMediaUrl(url);
+      })
+      .catch((err) => {
+        if (err.name !== "AbortError") {
+          setMediaError(err.message || "Unable to load preview from storage.");
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [file, isMediaKind]);
 
   if (!file) return null;
 
@@ -138,23 +159,28 @@ export function FilePreviewModal({ file, onClose, onDownload, onInspect }) {
                 <span>Download file</span>
               </button>
             </div>
+          ) : isMediaKind && !mediaUrl ? (
+            <div className="preview-fallback">
+              <div className="spinner" />
+              <p>Loading preview…</p>
+            </div>
           ) : kind === "image" ? (
             <img
-              src={inlineUrl}
+              src={mediaUrl}
               alt={file.name}
               className="preview-image"
               onError={() => setMediaError("The image could not be loaded from storage.")}
             />
           ) : kind === "pdf" ? (
-            <iframe title={file.name} src={inlineUrl} className="preview-pdf" />
+            <iframe title={file.name} src={mediaUrl} className="preview-pdf" />
           ) : kind === "video" ? (
-            <video controls src={inlineUrl} className="preview-video" />
+            <video controls src={mediaUrl} className="preview-video" />
           ) : kind === "audio" ? (
             <div className="preview-fallback">
               <div className="empty-icon">
                 <Icon name="audio" size={26} />
               </div>
-              <audio controls src={inlineUrl} className="preview-audio" />
+              <audio controls src={mediaUrl} className="preview-audio" />
             </div>
           ) : kind === "text" ? (
             textError ? (

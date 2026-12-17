@@ -1,5 +1,6 @@
 import { Worker } from "bullmq";
 
+import { createWorkerConnectionOptions } from "../config/bullmq.js";
 import { verifyPendingChunks } from "../service/chunkVerification.service.js";
 import { cleanupTempFiles, recoverUploads } from "../service/chunkRecovery.service.js";
 import {
@@ -8,35 +9,52 @@ import {
     VERIFY_CHUNKS_JOB,
 } from "../constants/chunkVerificationJobs.js";
 
-const chunkVerificationWorker = new Worker(
-    "chunk-verification",
-    async (job) => {
-        switch (job.name) {
-            case VERIFY_CHUNKS_JOB:
-                return verifyPendingChunks();
-            case RECOVER_UPLOADS_JOB:
-                return recoverUploads(job.data || {});
-            case CLEANUP_TEMP_FILES_JOB:
-                return cleanupTempFiles(job.data || {});
-            default:
-                throw new Error(`Unknown chunk job: ${job.name}`);
-        }
-    },
-    {
-        connection: {
-            url: process.env.REDIS_URL,
+// Conservative concurrency (3): maintenance jobs (recover-uploads and
+// cleanup-temp-files) are serialized via a single-flight + advisory lock so at
+// most 1 slot runs maintenance while >=2 slots remain free for 64 MiB chunk
+// verification without saturating disk I/O.
+export const CHUNK_WORKER_CONCURRENCY = 3;
+
+export const createChunkVerificationWorker = ({
+    connection = createWorkerConnectionOptions(),
+    concurrency = CHUNK_WORKER_CONCURRENCY,
+} = {}) => {
+    const worker = new Worker(
+        "chunk-verification",
+        async (job) => {
+            switch (job.name) {
+                case VERIFY_CHUNKS_JOB:
+                    return verifyPendingChunks();
+                case RECOVER_UPLOADS_JOB:
+                    return recoverUploads(job.data || {});
+                case CLEANUP_TEMP_FILES_JOB:
+                    return cleanupTempFiles(job.data || {});
+                default:
+                    throw new Error(`Unknown chunk job: ${job.name}`);
+            }
         },
-        concurrency: 1,
-    },
-);
+        {
+            connection,
+            concurrency,
+        },
+    );
 
-chunkVerificationWorker.on("ready", () => {
-    console.log("Chunk verification worker connected to Redis");
-});
+    worker.on("ready", () => {
+        console.log("Chunk verification worker connected to Redis");
+    });
 
-chunkVerificationWorker.on("failed", (job, error) => {
-    console.error("Chunk job failed:", job?.name, job?.id, error);
-});
+    worker.on("error", (error) => {
+        console.error("Chunk verification worker Redis error:", error.message);
+    });
+
+    worker.on("failed", (job, error) => {
+        console.error("Chunk job failed:", job?.name, job?.id, error?.message || error);
+    });
+
+    return worker;
+};
+
+const chunkVerificationWorker = createChunkVerificationWorker();
 
 console.log("Chunk verification worker initialized");
 

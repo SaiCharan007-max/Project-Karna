@@ -9,6 +9,7 @@ const SORT_COLUMNS = {
 const escapeLike = (value) => value.replace(/[\\%_]/g, "\\$&");
 
 export const listFiles = async ({
+    ownerId = null,
     search = "",
     sortBy = "date",
     sortOrder = "desc",
@@ -18,6 +19,11 @@ export const listFiles = async ({
 } = {}) => {
     const conditions = [];
     const params = [];
+
+    if (ownerId) {
+        params.push(ownerId);
+        conditions.push(`u.owner_id = $${params.length}`);
+    }
 
     if (search.trim()) {
         params.push(`%${escapeLike(search.trim())}%`);
@@ -75,7 +81,9 @@ export const listFiles = async ({
     };
 };
 
-export const getStorageUsage = async () => {
+export const getStorageUsage = async (ownerId = null) => {
+    const params = [];
+    const whereClause = ownerId ? (params.push(ownerId), "WHERE owner_id = $1") : "";
     const result = await pool.query(
         `SELECT
             COUNT(*) FILTER (WHERE status = 'completed')::int AS completed_files,
@@ -83,16 +91,21 @@ export const getStorageUsage = async () => {
             COUNT(*) FILTER (WHERE status IN ('initiated', 'in_progress', 'assembling'))::int AS active_uploads,
             COUNT(*) FILTER (WHERE status = 'storage_missing')::int AS missing_files,
             COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_uploads
-        FROM uploads`,
+        FROM uploads
+        ${whereClause}`,
+        params,
     );
 
     return result.rows[0];
 };
 
-export const getFileById = async (fileId) => {
+export const getFileById = async (fileId, ownerId = null) => {
+    const params = [fileId];
+    const ownerClause = ownerId ? (params.push(ownerId), "AND u.owner_id = $2") : "";
     const result = await pool.query(
         `SELECT
             u.id,
+            u.owner_id,
             u.original_name,
             u.mime_type,
             u.expected_size,
@@ -112,14 +125,17 @@ export const getFileById = async (fileId) => {
                 WHERE c.upload_id = u.id AND c.status = 'uploaded'
             ) AS verified_chunks
         FROM uploads u
-        WHERE u.id = $1`,
-        [fileId],
+        WHERE u.id = $1
+            ${ownerClause}`,
+        params,
     );
 
     return result.rows[0] || null;
 };
 
-export const renameFile = async (fileId, newName, extension) => {
+export const renameFile = async (fileId, newName, extension, ownerId = null) => {
+    const params = [fileId, newName, extension];
+    const ownerClause = ownerId ? (params.push(ownerId), "AND owner_id = $4") : "";
     const result = await pool.query(
         `UPDATE uploads
         SET
@@ -127,6 +143,7 @@ export const renameFile = async (fileId, newName, extension) => {
             extension = $3,
             updated_at = NOW()
         WHERE id = $1
+            ${ownerClause}
             AND status <> 'assembling'
         RETURNING
             id,
@@ -142,18 +159,20 @@ export const renameFile = async (fileId, newName, extension) => {
             total_chunks,
             created_at,
             updated_at`,
-        [fileId, newName, extension],
+        params,
     );
 
     return result.rows[0] || null;
 };
 
-export const markStorageMissing = async (fileId) => {
+export const markStorageMissing = async (fileId, ownerId = null) => {
+    const params = [fileId];
+    const ownerClause = ownerId ? (params.push(ownerId), "AND owner_id = $2") : "";
     await pool.query(
         `UPDATE uploads
         SET status = 'storage_missing', updated_at = NOW()
-        WHERE id = $1 AND status = 'completed'`,
-        [fileId],
+        WHERE id = $1 ${ownerClause} AND status = 'completed'`,
+        params,
     );
 };
 
@@ -183,21 +202,26 @@ export const rollbackTransaction = async (client) => {
     }
 };
 
-export const lockUploadForDelete = async (client, fileId) => {
+export const lockUploadForDelete = async (client, fileId, ownerId = null) => {
+    const params = [fileId];
+    const ownerClause = ownerId ? (params.push(ownerId), "AND owner_id = $2") : "";
     const result = await client.query(
-        `SELECT id, status, storage_path, extension
+        `SELECT id, owner_id, status, storage_path, extension
         FROM uploads
         WHERE id = $1
+            ${ownerClause}
         FOR UPDATE`,
-        [fileId],
+        params,
     );
     return result.rows[0] || null;
 };
 
-export const deleteUploadRow = async (client, fileId) => {
+export const deleteUploadRow = async (client, fileId, ownerId = null) => {
+    const params = [fileId];
+    const ownerClause = ownerId ? (params.push(ownerId), "AND owner_id = $2") : "";
     const result = await client.query(
-        `DELETE FROM uploads WHERE id = $1 RETURNING id`,
-        [fileId],
+        `DELETE FROM uploads WHERE id = $1 ${ownerClause} RETURNING id`,
+        params,
     );
     return result.rowCount > 0;
 };

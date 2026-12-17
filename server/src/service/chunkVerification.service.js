@@ -185,11 +185,19 @@ export const verifyPendingChunks = async () => {
             results.failed += 1;
             console.error("Failed verifying chunk attempt:", attempt.id, error.message);
 
-            await chunkRepository.releaseClaimedAttempt(
-                attempt.id,
-                attempt.claim_token,
-                VERIFICATION_RETRY_DELAY_SECONDS,
-            );
+            try {
+                await chunkRepository.releaseClaimedAttempt(
+                    attempt.id,
+                    attempt.claim_token,
+                    VERIFICATION_RETRY_DELAY_SECONDS,
+                );
+            } catch (releaseError) {
+                console.error(
+                    "Failed releasing chunk attempt claim:",
+                    attempt.id,
+                    releaseError.message,
+                );
+            }
         }
     }
 };

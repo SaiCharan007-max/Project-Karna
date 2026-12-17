@@ -20,6 +20,7 @@ import {
 } from "../utils/storage.utils.js";
 
 const TERMINAL_STATUSES = new Set(["completed", "failed", "storage_missing"]);
+const MAX_CONSECUTIVE_HEARTBEAT_ERRORS = 2;
 
 const removeChunkDirectory = async (uploadId) => {
     const dir = storagePath("chunks", uploadId);
@@ -91,17 +92,33 @@ const recoverOneAssembly = async (upload, summary) => {
     const finalPath = path.join(finishedDir, `${id}${extension || ""}`);
 
     const abortController = new AbortController();
+    let heartbeatStopped = false;
+    let failedRenewals = 0;
     const heartbeat = setInterval(async () => {
         try {
             const owned = await chunkRepository.touchAssemblingUpload(id, assembly_token);
+            if (heartbeatStopped) return;
             if (!owned) {
-                clearInterval(heartbeat);
+                stopHeartbeat();
                 abortController.abort(new Error("Lost assembly ownership during recovery"));
+                return;
             }
+            failedRenewals = 0;
         } catch (error) {
+            if (heartbeatStopped) return;
+            failedRenewals += 1;
             console.error("[recovery] Assembly heartbeat error:", id, error.message);
+            if (failedRenewals > MAX_CONSECUTIVE_HEARTBEAT_ERRORS) {
+                stopHeartbeat();
+                abortController.abort(new Error("Unable to confirm assembly ownership during recovery"));
+            }
         }
     }, ASSEMBLY_HEARTBEAT_INTERVAL_MS);
+    heartbeat.unref?.();
+    const stopHeartbeat = () => {
+        heartbeatStopped = true;
+        clearInterval(heartbeat);
+    };
 
     try {
         await fs.promises.mkdir(tempDir, { recursive: true });
@@ -116,16 +133,35 @@ const recoverOneAssembly = async (upload, summary) => {
         const finalCheck = await verifyFile(finalPath, expected_size, expected_hash);
         if (finalCheck.exists) {
             if (finalCheck.isValid) {
-                const completed = await chunkRepository.completeAssembledUpload(
-                    id,
-                    assembly_token,
-                    finalPath,
-                    finalCheck.size,
-                    finalCheck.hash,
-                );
-                if (completed) {
-                    await removeChunkDirectory(id);
-                    summary.completed += 1;
+                const commitClient = await chunkRepository.beginTransaction();
+                try {
+                    const locked = await chunkRepository.lockUpload(commitClient, id);
+                    stopHeartbeat();
+                    if (
+                        !abortController.signal.aborted &&
+                        locked &&
+                        locked.status === "assembling" &&
+                        locked.assembly_token === assembly_token
+                    ) {
+                        const completed = await chunkRepository.completeAssembledUpload(
+                            id,
+                            assembly_token,
+                            finalPath,
+                            finalCheck.size,
+                            finalCheck.hash,
+                            commitClient,
+                        );
+                        if (completed) {
+                            await chunkRepository.commitTransaction(commitClient);
+                            await removeChunkDirectory(id);
+                            summary.completed += 1;
+                            return;
+                        }
+                    }
+                    await chunkRepository.rollbackTransaction(commitClient);
+                } catch (error) {
+                    await chunkRepository.rollbackTransaction(commitClient);
+                    throw error;
                 }
                 return;
             }
@@ -141,12 +177,14 @@ const recoverOneAssembly = async (upload, summary) => {
 
         const wholeHash = crypto.createHash("sha256");
         let totalSize = 0;
+        let currentChunkNumber = null;
         let damagedChunk = null;
 
         try {
             await pipeline(
                 async function* () {
                     for (const chunk of inspection.orderedParts) {
+                        currentChunkNumber = chunk.chunk_number;
                         const partHash = crypto.createHash("sha256");
                         for await (const data of fs.createReadStream(chunk.storage_path)) {
                             partHash.update(data);
@@ -165,6 +203,9 @@ const recoverOneAssembly = async (upload, summary) => {
             );
         } catch (error) {
             await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+            if (error.code === "ENOENT" && currentChunkNumber !== null) {
+                damagedChunk = currentChunkNumber;
+            }
             if (damagedChunk !== null) {
                 await revertWithDamagedChunks(id, assembly_token, [damagedChunk]);
                 summary.reverted += 1;
@@ -184,25 +225,53 @@ const recoverOneAssembly = async (upload, summary) => {
             return;
         }
 
-        await fs.promises.rename(tempPath, finalPath);
-        const completed = await chunkRepository.completeAssembledUpload(
-            id,
-            assembly_token,
-            finalPath,
-            totalSize,
-            actualHash,
-        );
-        if (completed) {
+        if (abortController.signal.aborted) {
+            throw abortController.signal.reason;
+        }
+
+        const commitClient = await chunkRepository.beginTransaction();
+        try {
+            const locked = await chunkRepository.lockUpload(commitClient, id);
+            stopHeartbeat();
+
+            if (
+                abortController.signal.aborted ||
+                !locked ||
+                locked.status !== "assembling" ||
+                locked.assembly_token !== assembly_token
+            ) {
+                await chunkRepository.rollbackTransaction(commitClient);
+                await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+                return;
+            }
+
+            await fs.promises.rename(tempPath, finalPath);
+            const completed = await chunkRepository.completeAssembledUpload(
+                id,
+                assembly_token,
+                finalPath,
+                totalSize,
+                actualHash,
+                commitClient,
+            );
+            if (!completed) {
+                await chunkRepository.rollbackTransaction(commitClient);
+                return;
+            }
+            await chunkRepository.commitTransaction(commitClient);
             await removeChunkDirectory(id);
             summary.completed += 1;
             summary.reassembled += 1;
+        } catch (error) {
+            await chunkRepository.rollbackTransaction(commitClient);
+            throw error;
         }
     } catch (error) {
         await fs.promises.rm(tempPath, { force: true }).catch(() => {});
         summary.errors += 1;
         console.error("[recovery] Failed recovering assembly:", id, error.message);
     } finally {
-        clearInterval(heartbeat);
+        stopHeartbeat();
     }
 };
 

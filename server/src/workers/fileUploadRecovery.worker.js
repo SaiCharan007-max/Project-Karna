@@ -1,29 +1,26 @@
 import { Worker } from "bullmq";
 
+import { createWorkerConnectionOptions } from "../config/bullmq.js";
 import {
   reconcileUploadsPending,
   reconcileUploadsCompleted,
 } from "../service/fileUploadRecovery.service.js";
 
-const connection = {
-  url: process.env.REDIS_URL,
-};
+const connection = createWorkerConnectionOptions();
 
 // ============================================================
 // Pending / Unfinished Upload Recovery Worker
 // ============================================================
 
-const pendingRecoveryWorker = new Worker(
+export const pendingRecoveryWorker = new Worker(
   "file-upload-recovery-unfinished",
   async (job) => {
-    console.log("🔥 PENDING RECOVERY JOB RECEIVED");
-    console.log("Job name:", job.name);
-    console.log("Job ID:", job.id);
-
-    await reconcileUploadsPending();
+    console.log("Pending recovery job received:", job.name, job.id);
+    return reconcileUploadsPending();
   },
   {
     connection,
+    concurrency: 1,
   },
 );
 
@@ -31,17 +28,15 @@ const pendingRecoveryWorker = new Worker(
 // Completed Upload Audit Worker
 // ============================================================
 
-const completedRecoveryWorker = new Worker(
+export const completedRecoveryWorker = new Worker(
   "file-upload-recovery-completed",
   async (job) => {
-    console.log("🔥 COMPLETED AUDIT JOB RECEIVED");
-    console.log("Job name:", job.name);
-    console.log("Job ID:", job.id);
-
-    await reconcileUploadsCompleted();
+    console.log("Completed audit job received:", job.name, job.id);
+    return reconcileUploadsCompleted();
   },
   {
     connection,
+    concurrency: 1,
   },
 );
 
@@ -53,20 +48,24 @@ pendingRecoveryWorker.on("ready", () => {
   console.log("Pending recovery worker connected to Redis");
 });
 
+pendingRecoveryWorker.on("error", (error) => {
+  console.error("Pending recovery worker Redis error:", error.message);
+});
+
 pendingRecoveryWorker.on("completed", (job) => {
   console.log("Pending recovery job completed:", job.id);
 });
 
 pendingRecoveryWorker.on("failed", (job, error) => {
-  console.error(
-    "Pending recovery job failed:",
-    job?.id,
-    error,
-  );
+  console.error("Pending recovery job failed:", job?.id, error?.message || error);
 });
 
 completedRecoveryWorker.on("ready", () => {
   console.log("Completed audit worker connected to Redis");
+});
+
+completedRecoveryWorker.on("error", (error) => {
+  console.error("Completed audit worker Redis error:", error.message);
 });
 
 completedRecoveryWorker.on("completed", (job) => {
@@ -74,11 +73,7 @@ completedRecoveryWorker.on("completed", (job) => {
 });
 
 completedRecoveryWorker.on("failed", (job, error) => {
-  console.error(
-    "Completed audit job failed:",
-    job?.id,
-    error,
-  );
+  console.error("Completed audit job failed:", job?.id, error?.message || error);
 });
 
 console.log("File upload recovery workers initialized");

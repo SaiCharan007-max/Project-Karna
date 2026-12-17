@@ -12,32 +12,32 @@ const buildContentDisposition = (dispositionType, filename) => {
 };
 
 export const listFiles = asyncHandler(async (req, res) => {
-    const result = await fileRetrievalService.listFiles(req.query);
+    const result = await fileRetrievalService.listFiles(req.query, req.user.id);
     res.status(200).json(result);
 });
 
 export const getStorageUsage = asyncHandler(async (req, res) => {
-    const usage = await fileRetrievalService.getStorageUsage();
+    const usage = await fileRetrievalService.getStorageUsage(req.user.id);
     res.status(200).json(usage);
 });
 
 export const getFileMetadata = asyncHandler(async (req, res) => {
-    const file = await fileRetrievalService.getFileMetadata(req.params.id);
+    const file = await fileRetrievalService.getFileMetadata(req.params.id, req.user.id);
     res.status(200).json(file);
 });
 
 export const renameFile = asyncHandler(async (req, res) => {
-    const updated = await fileRetrievalService.renameFile(req.params.id, req.body?.name);
+    const updated = await fileRetrievalService.renameFile(req.params.id, req.body?.name, req.user.id);
     res.status(200).json(updated);
 });
 
 export const deleteFile = asyncHandler(async (req, res) => {
-    const result = await fileRetrievalService.deleteFile(req.params.id);
+    const result = await fileRetrievalService.deleteFile(req.params.id, req.user.id);
     res.status(200).json(result);
 });
 
 export const getFileById = asyncHandler(async (req, res) => {
-    const fileData = await fileRetrievalService.getFileById(req.params.id);
+    const fileData = await fileRetrievalService.getFileById(req.params.id, req.user.id);
     const totalSize = Number(fileData.total_size);
     const dispositionType =
         req.query.inline === "1" || req.query.disposition === "inline" ? "inline" : "attachment";

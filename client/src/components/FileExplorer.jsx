@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
-import { getFileContentUrl } from "../api/uploadsApi.js";
+import { useEffect, useRef, useState } from "react";
+import { fetchFileBlobUrl } from "../api/uploadsApi.js";
 import {
   STATUS_META,
   formatBytes,
@@ -12,12 +12,42 @@ import { Icon } from "./Icons.jsx";
 function FileThumb({ file }) {
   const kind = getFileKind(file);
   const extLabel = file.extension ? file.extension.replace(/^\./, "").toUpperCase() : "";
+  const [thumbUrl, setThumbUrl] = useState("");
+  const isCompletedImage = kind === "image" && file.status === "completed";
 
-  if (kind === "image" && file.status === "completed") {
+  useEffect(() => {
+    if (!isCompletedImage) {
+      setThumbUrl("");
+      return undefined;
+    }
+
+    let objectUrl = "";
+    const controller = new AbortController();
+
+    fetchFileBlobUrl(file.id, { inline: true, signal: controller.signal })
+      .then((url) => {
+        objectUrl = url;
+        setThumbUrl(url);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setThumbUrl("");
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [file.id, isCompletedImage]);
+
+  if (isCompletedImage && thumbUrl) {
     return (
       <div className="card-thumb is-image">
         <img
-          src={getFileContentUrl(file.id, { inline: true })}
+          src={thumbUrl}
           alt={file.name}
           loading="lazy"
         />
@@ -30,6 +60,103 @@ function FileThumb({ file }) {
         <Icon name={kind} size={24} />
       </div>
       {extLabel && <span className="thumb-ext">{extLabel}</span>}
+    </div>
+  );
+}
+
+function FileActionsMenu({ file, onOpenFile, onDownloadFile, onInspectFile, onRenameFile, onDeleteFile }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onPointerDown = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const run = (fn) => {
+    setOpen(false);
+    fn(file);
+  };
+
+  return (
+    <div className="file-menu-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className="action-icon"
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((prev) => !prev);
+        }}
+        aria-label={`Actions for ${file.name}`}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        title="File actions"
+      >
+        <Icon name="moreVertical" size={14} />
+      </button>
+
+      {open && (
+        <div className="dropdown-menu file-actions-menu" role="menu">
+          <button type="button" className="dropdown-item" role="menuitem" onClick={() => run(onOpenFile)}>
+            <Icon name="eye" size={14} />
+            <span>Preview</span>
+          </button>
+          {file.status === "completed" && (
+            <button
+              type="button"
+              className="dropdown-item"
+              role="menuitem"
+              onClick={() => run(onDownloadFile)}
+            >
+              <Icon name="download" size={14} />
+              <span>Download</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="dropdown-item"
+            role="menuitem"
+            onClick={() => run(onInspectFile)}
+          >
+            <Icon name="info" size={14} />
+            <span>Details</span>
+          </button>
+          <button
+            type="button"
+            className="dropdown-item"
+            role="menuitem"
+            disabled={file.status === "assembling"}
+            onClick={() => run(onRenameFile)}
+          >
+            <Icon name="edit" size={14} />
+            <span>Rename</span>
+          </button>
+          <div className="dropdown-divider" />
+          <button
+            type="button"
+            className="dropdown-item is-danger"
+            role="menuitem"
+            disabled={file.status === "assembling"}
+            onClick={() => run(onDeleteFile)}
+          >
+            <Icon name="trash" size={14} />
+            <span>{file.status === "completed" ? "Delete" : "Cancel & Delete"}</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -59,6 +186,8 @@ export function FileExplorer({
   error,
   search,
   onSearchChange,
+  statusFilter = "all",
+  onStatusFilterChange,
   sortBy,
   sortOrder,
   onSortChange,
@@ -137,6 +266,24 @@ export function FileExplorer({
               </kbd>
             )}
           </div>
+
+          {onStatusFilterChange && (
+            <div className="control-pill">
+              <label htmlFor="status-filter" className="sr-only">
+                Filter by status
+              </label>
+              <select
+                id="status-filter"
+                value={statusFilter}
+                onChange={(e) => onStatusFilterChange(e.target.value)}
+              >
+                <option value="all">All files</option>
+                <option value="completed">Completed</option>
+                <option value="active">In progress</option>
+                <option value="failed">Failed</option>
+              </select>
+            </div>
+          )}
 
           <div className="control-pill">
             <label htmlFor="sort-select" className="sr-only">
@@ -263,35 +410,14 @@ export function FileExplorer({
                       <Icon name="download" size={14} />
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="action-icon"
-                    onClick={() => onInspectFile(file)}
-                    title="Details"
-                    aria-label={`Details for ${file.name}`}
-                  >
-                    <Icon name="info" size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="action-icon"
-                    onClick={() => onRenameFile(file)}
-                    title="Rename"
-                    aria-label={`Rename ${file.name}`}
-                    disabled={file.status === "assembling"}
-                  >
-                    <Icon name="edit" size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="action-icon is-danger"
-                    onClick={() => onDeleteFile(file)}
-                    title={file.status === "completed" ? "Delete" : "Cancel & Delete"}
-                    aria-label={`Delete ${file.name}`}
-                    disabled={file.status === "assembling"}
-                  >
-                    <Icon name="trash" size={14} />
-                  </button>
+                  <FileActionsMenu
+                    file={file}
+                    onOpenFile={onOpenFile}
+                    onDownloadFile={onDownloadFile}
+                    onInspectFile={onInspectFile}
+                    onRenameFile={onRenameFile}
+                    onDeleteFile={onDeleteFile}
+                  />
                 </div>
               </div>
 
@@ -377,15 +503,6 @@ export function FileExplorer({
                     </td>
                     <td className="col-actions">
                       <div className="row-actions">
-                        <button
-                          type="button"
-                          className="action-icon"
-                          onClick={() => onOpenFile(file)}
-                          title="Open"
-                          aria-label={`Open ${file.name}`}
-                        >
-                          <Icon name="eye" size={14} />
-                        </button>
                         {file.status === "completed" && (
                           <button
                             type="button"
@@ -397,35 +514,14 @@ export function FileExplorer({
                             <Icon name="download" size={14} />
                           </button>
                         )}
-                        <button
-                          type="button"
-                          className="action-icon"
-                          onClick={() => onInspectFile(file)}
-                          title="Details"
-                          aria-label={`Details for ${file.name}`}
-                        >
-                          <Icon name="info" size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="action-icon"
-                          onClick={() => onRenameFile(file)}
-                          title="Rename"
-                          aria-label={`Rename ${file.name}`}
-                          disabled={file.status === "assembling"}
-                        >
-                          <Icon name="edit" size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="action-icon is-danger"
-                          onClick={() => onDeleteFile(file)}
-                          title="Delete"
-                          aria-label={`Delete ${file.name}`}
-                          disabled={file.status === "assembling"}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
+                        <FileActionsMenu
+                          file={file}
+                          onOpenFile={onOpenFile}
+                          onDownloadFile={onDownloadFile}
+                          onInspectFile={onInspectFile}
+                          onRenameFile={onRenameFile}
+                          onDeleteFile={onDeleteFile}
+                        />
                       </div>
                     </td>
                   </tr>

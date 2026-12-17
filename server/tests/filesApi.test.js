@@ -14,6 +14,8 @@ let server;
 let baseUrl;
 let workDir;
 
+const TEST_USER_ID = "11111111-1111-4111-8111-111111111111";
+
 before(async () => {
     process.env.REDIS_URL = "redis://localhost:6379/15";
 
@@ -27,7 +29,13 @@ before(async () => {
     await fs.mkdir(path.join(workDir, "storage", "temp"), { recursive: true });
     process.chdir(workDir);
 
-    const { default: app } = await import("../src/app.js");
+    const { createApp } = await import("../src/app.js");
+    const app = createApp({
+        authenticate: (req, _res, next) => {
+            req.user = { id: TEST_USER_ID, email: "test@example.com" };
+            next();
+        },
+    });
     server = app.listen(0);
     await new Promise((resolve) => server.once("listening", resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -64,6 +72,7 @@ const createCompletedFile = async (name, mimeType, content) => {
         ext,
         content.length,
         1,
+        TEST_USER_ID,
     );
     const client = await chunkRepo.beginTransaction();
     await chunkRepo.lockUpload(client, upload.id);
@@ -106,6 +115,7 @@ test("listing, search, sorting, metadata, and storage usage exclude internal pat
         ".bin",
         999,
         1,
+        TEST_USER_ID,
     );
 
     const listRes = await fetch(`${baseUrl}/files?sortBy=size&sortOrder=desc`);
@@ -229,6 +239,7 @@ test("DELETE /files/:id removes DB record and physical files atomically, and ref
         ".bin",
         10,
         1,
+        TEST_USER_ID,
     );
     const c = await chunkRepo.beginTransaction();
     await chunkRepo.lockUpload(c, active.id);

@@ -161,3 +161,37 @@ test("migration 002 adds verification_attempts on top of 001 and can be re-run",
         );
     });
 });
+
+test("migration 003 adds nullable owner_id column and index idempotently", async () => {
+    const { migration002File, migration003File } = await import("./helpers/testDb.js");
+    const migration001 = await fs.readFile(migration001File, "utf8");
+    const migration002 = await fs.readFile(migration002File, "utf8");
+    const migration003 = await fs.readFile(migration003File, "utf8");
+
+    await withPreMigrationSchema(async (client, schema) => {
+        await insertUpload(client, "completed");
+
+        await client.query(migration001);
+        await client.query(migration002);
+        await client.query(migration003);
+        await client.query(migration003);
+
+        const cols = await client.query(
+            `SELECT data_type, is_nullable
+             FROM information_schema.columns
+             WHERE table_schema = $1 AND table_name = 'uploads' AND column_name = 'owner_id'`,
+            [schema],
+        );
+        assert.equal(cols.rowCount, 1);
+        assert.equal(cols.rows[0].data_type, "uuid");
+        assert.equal(cols.rows[0].is_nullable, "YES");
+
+        const idx = await client.query(
+            `SELECT indexname
+             FROM pg_indexes
+             WHERE schemaname = $1 AND tablename = 'uploads' AND indexname = 'uploads_owner_id_created_at_idx'`,
+            [schema],
+        );
+        assert.equal(idx.rowCount, 1);
+    });
+});

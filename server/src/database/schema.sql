@@ -6,6 +6,9 @@ DROP TABLE IF EXISTS uploads;
 CREATE TABLE uploads (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 
+    -- Supabase auth user UUID owning this upload/file (nullable only for pre-auth rows).
+    owner_id UUID,
+
     original_name TEXT NOT NULL,
     mime_type TEXT,
     extension VARCHAR(20),
@@ -50,6 +53,7 @@ CREATE TABLE uploads (
 
 -- Stale-assembly claim, pending/completed upload recovery.
 CREATE INDEX uploads_status_updated_at_idx ON uploads (status, updated_at);
+CREATE INDEX uploads_owner_id_created_at_idx ON uploads (owner_id, created_at DESC);
 
 CREATE TABLE upload_chunks (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -42,7 +42,13 @@ before(async () => {
     recovery = await import("../src/service/chunkRecovery.service.js");
     ({ chunkVerificationQueue: queue } = await import("../src/queues/chunkVerification.queue.js"));
     ({ default: CHUNK_SIZE } = await import("../src/constants/chunkSize.js"));
-    const { default: app } = await import("../src/app.js");
+    const { createApp } = await import("../src/app.js");
+    const app = createApp({
+        authenticate: (req, _res, next) => {
+            req.user = { id: "11111111-1111-4111-8111-111111111111", email: "test@example.com" };
+            next();
+        },
+    });
 
     // 2 full 64 MiB chunks + a short trailing chunk so multi-chunk behavior matches production CHUNK_SIZE.
     FILE = crypto.randomBytes(2 * CHUNK_SIZE + 123_457);

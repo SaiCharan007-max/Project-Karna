@@ -1,6 +1,5 @@
 import fs from "fs";
 import fsp from "fs/promises";
-
 import path from "path";
 import crypto from "crypto";
 
@@ -12,7 +11,7 @@ const getTempFilePath = (id) => {
 };
 
 const getFinalFilePath = (id, extension) => {
-  return path.join(process.cwd(), "storage", "finished", `${id}${extension}`);
+  return path.join(process.cwd(), "storage", "finished", `${id}${extension || ""}`);
 };
 
 const calculateFileHash = async (filePath) => {
@@ -23,6 +22,16 @@ const calculateFileHash = async (filePath) => {
   }
 
   return hash.digest("hex");
+};
+
+const unlinkIfExists = async (filePath) => {
+  try {
+    await fsp.unlink(filePath);
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      throw error;
+    }
+  }
 };
 
 export const verifyFile = async (filePath, expectedSize, expectedHash) => {
@@ -41,167 +50,174 @@ export const verifyFile = async (filePath, expectedSize, expectedHash) => {
   };
 };
 
-export const reconcileUploadsPending = async () => {
-  const uploadsToReconcile = await filesRecoveryRepo.getUnfinishedFiles();
+export const reconcileUploadsPending = async ({ staleSeconds = 60 } = {}) => {
+  const summary = {
+    checked: 0,
+    completed: 0,
+    failed: 0,
+    skipped: 0,
+  };
 
-  for (const upload of uploadsToReconcile) {
-    const { id, expected_size, expected_hash, storage_path, extension } =
-      upload;
+  const candidates = await filesRecoveryRepo.getUnfinishedFiles(staleSeconds);
 
-    const tempPath = getTempFilePath(id);
-    const finalPath = getFinalFilePath(id, extension);
-
-    let filePath = null;
-    let isTempFile = false;
-
-    /*
-     * If the database already contains a storage path,
-     * try that path first.
-     *
-     * This represents the normal recovery case where
-     * the path was written to the database before the
-     * process was interrupted.
-     */
-
-    if (storage_path) {
-      try {
-        await fsp.stat(storage_path);
-        filePath = storage_path;
-      } catch (error) {
-        if (error.code !== "ENOENT") {
-          throw error;
-        }
-      }
-    }
-
-    /*
-     * If the database path was unavailable, check the
-     * deterministic final path.
-     *
-     * This handles the crash window:
-     *
-     * rename(temp, final)
-     *        ↓
-     * process crashes
-     *        ↓
-     * completeUpload() never executes
-     */
-    if (!filePath) {
-      try {
-        await fsp.stat(finalPath);
-        filePath = finalPath;
-      } catch (error) {
-        if (error.code !== "ENOENT") {
-          throw error;
-        }
-      }
-    }
-
-    /*
-     * If the final file doesn't exist, check the temp file.
-     */
-    if (!filePath) {
-      try {
-        await fsp.stat(tempPath);
-        filePath = tempPath;
-        isTempFile = true;
-      } catch (error) {
-        if (error.code !== "ENOENT") {
-          throw error;
-        }
-      }
-    }
-
-    /*
-     * Neither the final file nor the temp file exists.
-     * There is nothing that can be recovered.
-     */
-    if (!filePath) {
-      await filesRepo.updateStatus(id, "failed");
-      continue;
-    }
-
-    /*
-     * Verify the physical file against the metadata
-     * stored in PostgreSQL.
-     */
-    const { isValid, size, hash } = await verifyFile(
-      filePath,
-      expected_size,
-      expected_hash,
-    );
-
-    /*
-     * The physical file exists but is incomplete or
-     * corrupted.
-     */
-    console.log("========== RECOVERY VERIFICATION ==========");
-    console.log("ID:", id);
-    console.log("File:", filePath);
-
-    console.log("Expected size:", expected_size);
-    console.log("Actual size:", size);
-    console.log("Size match:", size === expected_size);
-
-    console.log("Expected hash:", expected_hash);
-    console.log("Actual hash:", hash);
-    console.log("Hash match:", hash === expected_hash);
-
-    console.log("Valid:", isValid);
-    console.log("============================================");
-    if (!isValid) {
-      await fsp.unlink(filePath);
-      await filesRepo.updateStatus(id, "failed");
-      continue;
-    }
-
-    /*
-     * If the valid file is still in temp storage,
-     * finalize the filesystem state first.
-     */
-    if (isTempFile) {
-      await fsp.rename(tempPath, finalPath);
-      filePath = finalPath;
-    }
-
-    /*
-     * The physical file is now in its final location,
-     * so repair the database state.
-     */
-    await filesRepo.completeUpload(id, filePath, size, hash);
-  }
-};
-
-export const reconcileUploadsCompleted = async () => {
-  const uploadsToReconcile = await filesRecoveryRepo.getCompletedFiles();
-
-  for (const upload of uploadsToReconcile) {
-    const { id, expected_size, expected_hash, storage_path } = upload;
-
-    if (!storage_path) {
-      await filesRepo.updateStatus(id, "storage_missing");
-      continue;
-    }
+  for (const candidate of candidates) {
+    const client = await filesRecoveryRepo.beginTransaction();
 
     try {
-      const { isValid } = await verifyFile(
-        storage_path,
+      // Re-check staleness under FOR UPDATE SKIP LOCKED so active uploads whose
+      // heartbeat just renewed updated_at or concurrent workers are skipped safely.
+      const upload = await filesRecoveryRepo.lockUnfinishedFileForRecovery(
+        client,
+        candidate.id,
+        staleSeconds,
+      );
+
+      if (!upload) {
+        await filesRecoveryRepo.rollbackTransaction(client);
+        summary.skipped += 1;
+        continue;
+      }
+
+      summary.checked += 1;
+
+      const { id, expected_size, expected_hash, storage_path, extension } = upload;
+      const tempPath = getTempFilePath(id);
+      const finalPath = getFinalFilePath(id, extension);
+
+      let filePath = null;
+      let isTempFile = false;
+
+      if (storage_path) {
+        try {
+          await fsp.stat(storage_path);
+          filePath = storage_path;
+        } catch (error) {
+          if (error.code !== "ENOENT") {
+            throw error;
+          }
+        }
+      }
+
+      if (!filePath) {
+        try {
+          await fsp.stat(finalPath);
+          filePath = finalPath;
+        } catch (error) {
+          if (error.code !== "ENOENT") {
+            throw error;
+          }
+        }
+      }
+
+      if (!filePath) {
+        try {
+          await fsp.stat(tempPath);
+          filePath = tempPath;
+          isTempFile = true;
+        } catch (error) {
+          if (error.code !== "ENOENT") {
+            throw error;
+          }
+        }
+      }
+
+      if (!filePath) {
+        await filesRepo.failUploadIfInProgress(id, client);
+        await filesRecoveryRepo.commitTransaction(client);
+        summary.failed += 1;
+        continue;
+      }
+
+      const { isValid, size, hash } = await verifyFile(
+        filePath,
         expected_size,
         expected_hash,
       );
 
       if (!isValid) {
-        await fsp.unlink(storage_path);
-
-        await filesRepo.updateStatus(id, "storage_missing");
-      }
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        await filesRepo.updateStatus(id, "storage_missing");
+        await unlinkIfExists(filePath);
+        await filesRepo.failUploadIfInProgress(id, client);
+        await filesRecoveryRepo.commitTransaction(client);
+        summary.failed += 1;
         continue;
       }
 
+      if (isTempFile) {
+        await fsp.mkdir(path.dirname(finalPath), { recursive: true });
+        await fsp.rename(tempPath, finalPath);
+        filePath = finalPath;
+      }
+
+      await filesRepo.completeUpload(id, filePath, size, hash, client);
+      await filesRecoveryRepo.commitTransaction(client);
+      summary.completed += 1;
+    } catch (error) {
+      await filesRecoveryRepo.rollbackTransaction(client);
       throw error;
     }
   }
+
+  return summary;
+};
+
+export const reconcileUploadsCompleted = async ({ staleSeconds = 60 } = {}) => {
+  const summary = {
+    checked: 0,
+    markedMissing: 0,
+    skipped: 0,
+  };
+
+  const candidates = await filesRecoveryRepo.getCompletedFiles(staleSeconds);
+
+  for (const candidate of candidates) {
+    const client = await filesRecoveryRepo.beginTransaction();
+
+    try {
+      const upload = await filesRecoveryRepo.lockCompletedFileForAudit(client, candidate.id);
+      if (!upload) {
+        await filesRecoveryRepo.rollbackTransaction(client);
+        summary.skipped += 1;
+        continue;
+      }
+
+      summary.checked += 1;
+
+      const { id, expected_size, expected_hash, total_size, actual_hash, storage_path } = upload;
+
+      if (!storage_path) {
+        await filesRepo.updateStatus(id, "storage_missing", client);
+        await filesRecoveryRepo.commitTransaction(client);
+        summary.markedMissing += 1;
+        continue;
+      }
+
+      try {
+        const { isValid } = await verifyFile(
+          storage_path,
+          expected_size ?? total_size,
+          expected_hash ?? actual_hash,
+        );
+
+        if (!isValid) {
+          await unlinkIfExists(storage_path);
+          await filesRepo.updateStatus(id, "storage_missing", client);
+          summary.markedMissing += 1;
+        }
+      } catch (error) {
+        if (error.code === "ENOENT") {
+          await filesRepo.updateStatus(id, "storage_missing", client);
+          summary.markedMissing += 1;
+        } else {
+          throw error;
+        }
+      }
+
+      await filesRecoveryRepo.commitTransaction(client);
+    } catch (error) {
+      await filesRecoveryRepo.rollbackTransaction(client);
+      throw error;
+    }
+  }
+
+  return summary;
 };

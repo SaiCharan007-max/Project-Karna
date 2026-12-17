@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
   deleteFile,
-  getFileContentUrl,
+  fetchFileForDownload,
   listFiles,
   renameFile,
   uploadStandardFile,
 } from "./api/uploadsApi.js";
+import { AuthScreen } from "./components/AuthScreen.jsx";
 import { FileExplorer } from "./components/FileExplorer.jsx";
 import {
   DeleteConfirmModal,
@@ -14,8 +15,13 @@ import {
   FilePreviewModal,
   RenameModal,
 } from "./components/FileModals.jsx";
+import { OverviewPage } from "./components/OverviewPage.jsx";
+import { SettingsPage } from "./components/SettingsPage.jsx";
 import { Sidebar } from "./components/Sidebar.jsx";
+import { TopBar } from "./components/TopBar.jsx";
 import { UploadDrawer } from "./components/UploadDrawer.jsx";
+import { UploadsPage } from "./components/UploadsPage.jsx";
+import { AuthProvider, useAuth } from "./context/AuthContext.jsx";
 import {
   DEFAULT_CHUNK_SIZE,
   calculateTotalChunks,
@@ -29,13 +35,16 @@ import {
 } from "./lib/resumableUpload.js";
 import { hashBlob } from "./lib/sha256.js";
 
-const SECTION_TITLES = {
-  "my-files": "My Files",
-  recent: "Recent Files",
-  active: "In Progress",
+const PAGE_TITLES = {
+  overview: { title: "Overview", subtitle: "Storage summary and recent activity" },
+  files: { title: "My Files", subtitle: "Browse, preview, rename, and download stored files" },
+  uploads: { title: "Uploads", subtitle: "Manage resumable and multipart file transfers" },
+  settings: { title: "Settings", subtitle: "Account profile, password security, and session" },
 };
 
-function App() {
+function Workspace() {
+  const { user, signOut } = useAuth();
+
   const fileInputRef = useRef(null);
   const resumeInputRef = useRef(null);
   const abortMapRef = useRef(new Map());
@@ -44,12 +53,17 @@ function App() {
   const isDrainingQueueRef = useRef(false);
   const cancelledIdsRef = useRef(new Set());
 
-  const [activeSection, setActiveSection] = useState("my-files");
+  const [activePage, setActivePage] = useState("overview");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
   const [sortBy, setSortBy] = useState("date");
   const [sortOrder, setSortOrder] = useState("desc");
   const [viewMode, setViewMode] = useState("grid");
+  const [uploadMode, setUploadMode] = useState("auto");
 
   const [files, setFiles] = useState([]);
   const [totalFiles, setTotalFiles] = useState(0);
@@ -58,6 +72,7 @@ function App() {
     completedFiles: 0,
     activeUploads: 0,
     missingFiles: 0,
+    failedUploads: 0,
   });
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState("");
@@ -82,20 +97,12 @@ function App() {
       setLoading(true);
       setListError("");
       try {
-        const statusFilter =
-          activeSection === "active"
-            ? "active"
-            : activeSection === "recent"
-              ? "completed"
-              : "all";
-        const effectiveSortBy = activeSection === "recent" ? "date" : sortBy;
-        const effectiveSortOrder = activeSection === "recent" ? "desc" : sortOrder;
-
+        const useExplorerFilters = activePage === "files";
         const data = await listFiles({
-          q: debouncedSearch,
-          sortBy: effectiveSortBy,
-          sortOrder: effectiveSortOrder,
-          status: statusFilter,
+          q: useExplorerFilters ? debouncedSearch : "",
+          sortBy: useExplorerFilters ? sortBy : "date",
+          sortOrder: useExplorerFilters ? sortOrder : "desc",
+          status: useExplorerFilters ? statusFilter : "all",
           signal,
         });
 
@@ -112,7 +119,7 @@ function App() {
         setLoading(false);
       }
     },
-    [activeSection, debouncedSearch, sortBy, sortOrder],
+    [activePage, debouncedSearch, sortBy, sortOrder, statusFilter],
   );
 
   useEffect(() => {
@@ -140,7 +147,7 @@ function App() {
   // Hydrate any saved resumable upload on reload from backend status endpoint.
   useEffect(() => {
     const saved = loadResumableSession();
-    if (!saved?.uploadId) return;
+    if (!saved?.uploadId) return undefined;
 
     const controller = new AbortController();
     const localId = `saved-${saved.uploadId}`;
@@ -222,7 +229,7 @@ function App() {
         }
       })
       .catch((err) => {
-        if (err instanceof ApiError && err.status === 404) {
+        if (err instanceof ApiError && (err.status === 404 || err.status === 401)) {
           clearResumableSession();
         }
       });
@@ -231,15 +238,25 @@ function App() {
   }, [refreshFiles, updateTransfer]);
 
   const startSingleTransfer = useCallback(
-    async (localId, targetFile, savedSession = null) => {
+    async (localId, targetFile, savedSession = null, mode = "auto") => {
       const controller = new AbortController();
       abortMapRef.current.set(localId, controller);
 
       try {
-        if (targetFile.size === 0) {
-          updateTransfer(localId, { phase: "hashing", detail: "Preparing empty file…" });
+        const useStandard =
+          targetFile.size === 0 ||
+          (mode === "standard" && !savedSession && targetFile.size < DEFAULT_CHUNK_SIZE);
+
+        if (useStandard) {
+          updateTransfer(localId, {
+            phase: "hashing",
+            detail: "Calculating file SHA-256…",
+          });
           const hash = await hashBlob(targetFile, { signal: controller.signal });
-          updateTransfer(localId, { phase: "uploading", detail: "Uploading…" });
+          updateTransfer(localId, {
+            phase: "uploading",
+            detail: "Uploading via multipart stream…",
+          });
           const res = await uploadStandardFile({
             file: targetFile,
             idempotencyKey: generateIdempotencyKey(),
@@ -328,7 +345,12 @@ function App() {
         if (!nextItem || cancelledIdsRef.current.has(nextItem.localId)) {
           continue;
         }
-        await startSingleTransfer(nextItem.localId, nextItem.file, nextItem.savedSession);
+        await startSingleTransfer(
+          nextItem.localId,
+          nextItem.file,
+          nextItem.savedSession,
+          nextItem.mode,
+        );
       }
     } finally {
       isDrainingQueueRef.current = false;
@@ -346,14 +368,19 @@ function App() {
       for (const candidate of candidates) {
         const localId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
         const matchesSaved = doesFileMatchSession(candidate, currentSaved);
-        const totalChunks =
-          candidate.size > 0 ? calculateTotalChunks(candidate.size, DEFAULT_CHUNK_SIZE) : 0;
+        const isStandardSingleShot =
+          candidate.size === 0 ||
+          (uploadMode === "standard" && !matchesSaved && candidate.size < DEFAULT_CHUNK_SIZE);
+        const totalChunks = isStandardSingleShot
+          ? 0
+          : calculateTotalChunks(candidate.size, DEFAULT_CHUNK_SIZE);
 
         setTransfers((prev) => [
           ...prev,
           {
             localId,
             file: candidate,
+            mode: uploadMode,
             savedSession: matchesSaved ? currentSaved : null,
             uploadId: matchesSaved ? currentSaved.uploadId : null,
             fileName: candidate.name,
@@ -375,12 +402,13 @@ function App() {
           localId,
           file: candidate,
           savedSession: matchesSaved ? currentSaved : null,
+          mode: uploadMode,
         });
       }
 
       drainQueue();
     },
-    [drainQueue],
+    [drainQueue, uploadMode],
   );
 
   const handlePauseTransfer = (localId) => {
@@ -394,7 +422,12 @@ function App() {
     const saved = loadResumableSession();
     const matched = doesFileMatchSession(item.file, saved) ? saved : item.savedSession;
     updateTransfer(localId, { phase: "queued", detail: "Queued to resume…", error: "" });
-    pendingQueueRef.current.push({ localId, file: item.file, savedSession: matched });
+    pendingQueueRef.current.push({
+      localId,
+      file: item.file,
+      savedSession: matched,
+      mode: item.mode || "auto",
+    });
     drainQueue();
   };
 
@@ -427,14 +460,18 @@ function App() {
     if (file.status !== "completed") return;
     setActionNotice("");
     try {
+      const response = await fetchFileForDownload(file.id);
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
       const link = document.createElement("a");
-      link.href = getFileContentUrl(file.id);
+      link.href = objectUrl;
       link.download = file.name;
       document.body.appendChild(link);
       link.click();
       link.remove();
-    } catch {
-      setActionNotice("Unable to download file.");
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (err) {
+      setActionNotice(err?.message || "Unable to download file.");
     }
   };
 
@@ -457,9 +494,21 @@ function App() {
     resumeInputRef.current?.click();
   };
 
+  const handleSignOutClick = async () => {
+    for (const controller of abortMapRef.current.values()) {
+      controller.abort();
+    }
+    abortMapRef.current.clear();
+    pendingQueueRef.current = [];
+    clearResumableSession();
+    await signOut();
+  };
+
   const activeQueueCount = transfers.filter((t) =>
     ["queued", "hashing", "initializing", "uploading", "verifying", "assembling"].includes(t.phase),
   ).length;
+
+  const pageHeader = PAGE_TITLES[activePage] || PAGE_TITLES.overview;
 
   return (
     <div
@@ -469,22 +518,21 @@ function App() {
         setDraggingOver(true);
       }}
       onDragLeave={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget)) {
-          setDraggingOver(false);
-        }
+        if (e.currentTarget === e.target) setDraggingOver(false);
       }}
       onDrop={(e) => {
         e.preventDefault();
         setDraggingOver(false);
-        enqueueFiles(e.dataTransfer.files);
+        if (e.dataTransfer.files?.length) {
+          enqueueFiles(e.dataTransfer.files);
+        }
       }}
     >
       <input
         ref={fileInputRef}
         type="file"
         multiple
-        className="sr-only"
-        id="explorer-file-input"
+        hidden
         onChange={(e) => {
           enqueueFiles(e.target.files);
           e.target.value = "";
@@ -494,72 +542,126 @@ function App() {
       <input
         ref={resumeInputRef}
         type="file"
-        className="sr-only"
+        hidden
         onChange={(e) => {
           const picked = e.target.files?.[0];
           const target = pendingResumeTargetRef.current;
+          pendingResumeTargetRef.current = null;
           e.target.value = "";
           if (!picked || !target) return;
 
-          if (
-            picked.name !== target.fileName ||
-            picked.size !== target.fileSize
-          ) {
+          if (!doesFileMatchSession(picked, target.savedSession)) {
             updateTransfer(target.localId, {
-              error: `Please select "${target.fileName}" (${target.fileSize} bytes) to resume.`,
+              error: `Selected file does not match "${target.fileName}" (${target.fileSize} bytes).`,
             });
             return;
           }
-
-          updateTransfer(target.localId, { file: picked, error: "" });
-          startSingleTransfer(target.localId, picked, target.savedSession);
+          updateTransfer(target.localId, { file: picked, error: "", phase: "queued" });
+          startSingleTransfer(target.localId, picked, target.savedSession, "auto");
         }}
       />
 
       <Sidebar
-        activeSection={activeSection}
-        onSelectSection={setActiveSection}
+        activePage={activePage}
+        onSelectPage={setActivePage}
         onTriggerUpload={() => fileInputRef.current?.click()}
         storageUsage={storageUsage}
         activeQueueCount={activeQueueCount}
-        onToggleTransfers={() => setDrawerOpen((prev) => !prev)}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      <main className="main-workspace">
-        {actionNotice && (
-          <div className="banner-error" role="alert">
-            <span>{actionNotice}</span>
-            <button type="button" onClick={() => setActionNotice("")}>
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        <FileExplorer
-          title={SECTION_TITLES[activeSection] || "My Files"}
-          files={files}
-          total={totalFiles}
-          loading={loading}
-          error={listError}
-          search={search}
-          onSearchChange={setSearch}
-          sortBy={sortBy}
-          sortOrder={sortOrder}
-          onSortChange={(col, ord) => {
-            setSortBy(col);
-            setSortOrder(ord);
-          }}
-          viewMode={viewMode}
-          onViewModeChange={setViewMode}
-          onRefresh={refreshFiles}
+      <div className="workspace-shell">
+        <TopBar
+          title={pageHeader.title}
+          subtitle={pageHeader.subtitle}
+          userEmail={user?.email || ""}
+          emailConfirmed={Boolean(user?.email_confirmed_at)}
+          activeQueueCount={activeQueueCount}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onTriggerUpload={() => fileInputRef.current?.click()}
-          onOpenFile={setPreviewFile}
-          onDownloadFile={handleDownloadFile}
-          onRenameFile={setRenameTarget}
-          onInspectFile={setDetailsFile}
-          onDeleteFile={setDeleteTarget}
+          onOpenUploads={() => setActivePage("uploads")}
+          onOpenSettings={() => setActivePage("settings")}
+          onSignOut={handleSignOutClick}
         />
-      </main>
+
+        <main className="main-workspace">
+          {actionNotice && (
+            <div className="banner-error" role="alert">
+              <span>{actionNotice}</span>
+              <button type="button" onClick={() => setActionNotice("")}>
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {activePage === "overview" && (
+            <OverviewPage
+              userEmail={user?.email || ""}
+              files={files}
+              storageUsage={storageUsage}
+              transfers={transfers}
+              loading={loading}
+              error={listError}
+              onRetry={refreshFiles}
+              onTriggerUpload={() => fileInputRef.current?.click()}
+              onNavigate={setActivePage}
+              onOpenFile={setPreviewFile}
+              onDownloadFile={handleDownloadFile}
+            />
+          )}
+
+          {activePage === "files" && (
+            <FileExplorer
+              title="My Files"
+              files={files}
+              total={totalFiles}
+              loading={loading}
+              error={listError}
+              search={search}
+              onSearchChange={setSearch}
+              statusFilter={statusFilter}
+              onStatusFilterChange={setStatusFilter}
+              sortBy={sortBy}
+              sortOrder={sortOrder}
+              onSortChange={(col, ord) => {
+                setSortBy(col);
+                setSortOrder(ord);
+              }}
+              viewMode={viewMode}
+              onViewModeChange={setViewMode}
+              onRefresh={refreshFiles}
+              onTriggerUpload={() => fileInputRef.current?.click()}
+              onOpenFile={setPreviewFile}
+              onDownloadFile={handleDownloadFile}
+              onRenameFile={setRenameTarget}
+              onInspectFile={setDetailsFile}
+              onDeleteFile={setDeleteTarget}
+            />
+          )}
+
+          {activePage === "uploads" && (
+            <UploadsPage
+              transfers={transfers}
+              uploadMode={uploadMode}
+              onUploadModeChange={setUploadMode}
+              onDropFiles={enqueueFiles}
+              onPause={handlePauseTransfer}
+              onResume={handleResumeTransfer}
+              onRetry={handleResumeTransfer}
+              onCancel={handleCancelTransfer}
+              onClearDone={() => setTransfers((prev) => prev.filter((t) => t.phase !== "complete"))}
+              onSelectResumeFile={handleSelectResumeFile}
+              serverFiles={files}
+              onDeleteServerUpload={setDeleteTarget}
+            />
+          )}
+
+          {activePage === "settings" && <SettingsPage />}
+        </main>
+      </div>
 
       {detailsFile && (
         <FileDetailsDrawer
@@ -595,17 +697,19 @@ function App() {
         onConfirm={handleDeleteConfirm}
       />
 
-      <UploadDrawer
-        transfers={transfers}
-        isOpen={drawerOpen}
-        onToggleOpen={() => setDrawerOpen((prev) => !prev)}
-        onPause={handlePauseTransfer}
-        onResume={handleResumeTransfer}
-        onRetry={handleResumeTransfer}
-        onCancel={handleCancelTransfer}
-        onClearDone={() => setTransfers((prev) => prev.filter((t) => t.phase !== "complete"))}
-        onSelectResumeFile={handleSelectResumeFile}
-      />
+      {activePage !== "uploads" && (
+        <UploadDrawer
+          transfers={transfers}
+          isOpen={drawerOpen}
+          onToggleOpen={() => setDrawerOpen((prev) => !prev)}
+          onPause={handlePauseTransfer}
+          onResume={handleResumeTransfer}
+          onRetry={handleResumeTransfer}
+          onCancel={handleCancelTransfer}
+          onClearDone={() => setTransfers((prev) => prev.filter((t) => t.phase !== "complete"))}
+          onSelectResumeFile={handleSelectResumeFile}
+        />
+      )}
 
       {draggingOver && (
         <div className="drop-overlay" aria-hidden="true">
@@ -616,6 +720,35 @@ function App() {
         </div>
       )}
     </div>
+  );
+}
+
+function AuthenticatedGate() {
+  const { isConfigured, session, loading, authMode } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card auth-loading">
+          <div className="spinner" />
+          <p className="auth-subtitle">Restoring your session…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isConfigured || !session || authMode === "recovery") {
+    return <AuthScreen />;
+  }
+
+  return <Workspace key={session.user.id} />;
+}
+
+function App() {
+  return (
+    <AuthProvider>
+      <AuthenticatedGate />
+    </AuthProvider>
   );
 }
 
