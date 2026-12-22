@@ -3,17 +3,36 @@ import {
   completeResumableUpload,
   getUploadStatus,
   initializeResumableUpload,
+  requestS3PartUrls,
   uploadChunkBinary,
+  uploadPartToPresignedUrl,
 } from "../api/uploadsApi.js";
 import { hashBlob } from "./sha256.js";
 
 // Matches server/src/constants/chunkSize.js (64 MiB).
 export const DEFAULT_CHUNK_SIZE = 1024 * 1024 * 64;
+export const S3_PART_CONCURRENCY = 4;
+export const S3_URL_BATCH_SIZE = 16;
 
 const STORAGE_KEY = "karna-resumable-session";
 const MAX_CHUNK_RETRIES = 3;
 const MAX_VERIFY_RETRIES = 2;
 const POLL_INTERVAL_MS = 500;
+
+export function getPartByteRange(partNumber, fileSize, chunkSize) {
+  const start = (partNumber - 1) * chunkSize;
+  const end = Math.min(fileSize, start + chunkSize);
+  return { start, end, size: Math.max(0, end - start) };
+}
+
+export function sumPartBytes(partNumbers, fileSize, chunkSize) {
+  if (!Array.isArray(partNumbers) || !fileSize || !chunkSize) return 0;
+  let total = 0;
+  for (const partNumber of partNumbers) {
+    total += getPartByteRange(partNumber, fileSize, chunkSize).size;
+  }
+  return total;
+}
 
 export function calculateTotalChunks(fileSize, chunkSize = DEFAULT_CHUNK_SIZE) {
   if (!Number.isFinite(fileSize) || fileSize <= 0 || chunkSize <= 0) return 0;
@@ -157,11 +176,88 @@ function buildProgressSnapshot({
   };
 }
 
+function buildS3ProgressSnapshot({
+  phase,
+  uploadId = null,
+  fileName,
+  fileSize,
+  chunkSize,
+  totalParts,
+  uploadStatus = null,
+  uploadedParts = [],
+  missingParts = [],
+  inFlightBytes = 0,
+  hashProgress = 0,
+  detail = "",
+}) {
+  const uploadedSet = new Set(uploadedParts);
+  const uploadedBytes = sumPartBytes(Array.from(uploadedSet), fileSize, chunkSize);
+  const acceptedBytes = Math.min(fileSize, uploadedBytes + inFlightBytes);
+  const verifiedBytes = uploadStatus === "AVAILABLE" ? fileSize : uploadedBytes;
+
+  return {
+    phase,
+    uploadId,
+    storageProvider: "s3",
+    backendStatus: uploadStatus,
+    fileName,
+    fileSize,
+    chunkSize,
+    totalChunks: totalParts,
+    totalParts,
+    uploadedChunks: Array.from(uploadedSet).sort((a, b) => a - b),
+    uploadedParts: Array.from(uploadedSet).sort((a, b) => a - b),
+    uploadingChunks: [],
+    pendingVerificationChunks: [],
+    missingChunks: missingParts,
+    missingParts,
+    verifiedBytes,
+    acceptedBytes,
+    verifiedPercent: fileSize > 0 ? Math.round((verifiedBytes / fileSize) * 100) : 0,
+    acceptedPercent: fileSize > 0 ? Math.round((acceptedBytes / fileSize) * 100) : 0,
+    hashProgress,
+    detail,
+  };
+}
+
 /**
  * Queries the backend's upload-status endpoint for a saved upload session on reload.
  */
 export async function inspectSavedUpload(savedSession, { signal } = {}) {
   const statusPayload = await getUploadStatus(savedSession.uploadId, { signal });
+  if (statusPayload.storageProvider === "s3" || savedSession.storageProvider === "s3") {
+    const totalParts = statusPayload.totalParts || savedSession.totalParts || savedSession.totalChunks;
+    const uploadedParts = statusPayload.uploadedParts || [];
+    const missingParts = statusPayload.missingParts || [];
+    const uploadStatus = statusPayload.uploadStatus;
+    return buildS3ProgressSnapshot({
+      phase:
+        statusPayload.status === "completed" || uploadStatus === "AVAILABLE"
+          ? "complete"
+          : statusPayload.status === "failed" ||
+              statusPayload.status === "aborted" ||
+              statusPayload.status === "storage_missing" ||
+              uploadStatus === "FAILED" ||
+              uploadStatus === "ABORTED"
+            ? "error"
+            : "paused",
+      uploadId: savedSession.uploadId,
+      fileName: savedSession.fileName,
+      fileSize: savedSession.fileSize,
+      chunkSize: statusPayload.chunkSize || savedSession.chunkSize || DEFAULT_CHUNK_SIZE,
+      totalParts,
+      uploadStatus,
+      uploadedParts,
+      missingParts,
+      detail:
+        statusPayload.status === "completed" || uploadStatus === "AVAILABLE"
+          ? "Upload verified and completed."
+          : missingParts.length > 0
+            ? `Select "${savedSession.fileName}" to resume ${missingParts.length} remaining part(s).`
+            : "All parts uploaded; verifying file integrity.",
+    });
+  }
+
   return buildProgressSnapshot({
     phase:
       statusPayload.status === "completed"
@@ -192,14 +288,310 @@ function isRetryableChunkError(error) {
   return true;
 }
 
+async function executeS3MultipartUpload({
+  file,
+  session,
+  onProgress,
+  signal,
+  concurrency = S3_PART_CONCURRENCY,
+  batchSize = S3_URL_BATCH_SIZE,
+}) {
+  const uploadId = session.uploadId;
+  const chunkSize = session.chunkSize || DEFAULT_CHUNK_SIZE;
+  const totalParts = session.totalParts || calculateTotalChunks(file.size, chunkSize);
+
+  const completedETags = new Map();
+  let completeRetries = 0;
+
+  while (true) {
+    if (signal?.aborted) {
+      throw new DOMException("Upload paused", "AbortError");
+    }
+
+    const statusPayload = await getUploadStatus(uploadId, { signal });
+    const uploadStatus = statusPayload.uploadStatus;
+    const uploadedParts = statusPayload.uploadedParts || [];
+    const missingParts = statusPayload.missingParts || [];
+
+    if (statusPayload.status === "completed" || uploadStatus === "AVAILABLE") {
+      clearResumableSession();
+      const snap = buildS3ProgressSnapshot({
+        phase: "complete",
+        uploadId,
+        fileName: file.name,
+        fileSize: file.size,
+        chunkSize,
+        totalParts,
+        uploadStatus: "AVAILABLE",
+        uploadedParts: Array.from({ length: totalParts }, (_, i) => i + 1),
+        missingParts: [],
+        detail: "Upload verified and completed.",
+      });
+      onProgress(snap);
+      return { uploadId, status: "completed", storageProvider: "s3", snapshot: snap };
+    }
+
+    if (
+      statusPayload.status === "failed" ||
+      statusPayload.status === "aborted" ||
+      statusPayload.status === "storage_missing" ||
+      uploadStatus === "FAILED" ||
+      uploadStatus === "ABORTED"
+    ) {
+      clearResumableSession();
+      throw new ApiError(
+        uploadStatus === "ABORTED" ? "Upload was aborted." : "Upload failed on the server.",
+        410,
+      );
+    }
+
+    if (uploadStatus === "COMPLETING" || uploadStatus === "PENDING_VERIFICATION") {
+      onProgress(
+        buildS3ProgressSnapshot({
+          phase: uploadStatus === "COMPLETING" ? "assembling" : "verifying",
+          uploadId,
+          fileName: file.name,
+          fileSize: file.size,
+          chunkSize,
+          totalParts,
+          uploadStatus,
+          uploadedParts,
+          missingParts: [],
+          detail:
+            uploadStatus === "COMPLETING"
+              ? "Finalizing S3 multipart upload…"
+              : "Verifying whole-file SHA-256 integrity on server…",
+        }),
+      );
+      await sleep(POLL_INTERVAL_MS, signal);
+      continue;
+    }
+
+    if (missingParts.length > 0) {
+      const localUploaded = new Set(uploadedParts);
+      const inFlightBytesByPart = new Map();
+
+      const emitUploadingProgress = (detail) => {
+        let inFlightBytes = 0;
+        for (const bytes of inFlightBytesByPart.values()) {
+          inFlightBytes += bytes;
+        }
+        onProgress(
+          buildS3ProgressSnapshot({
+            phase: "uploading",
+            uploadId,
+            fileName: file.name,
+            fileSize: file.size,
+            chunkSize,
+            totalParts,
+            uploadStatus: "UPLOADING",
+            uploadedParts: Array.from(localUploaded),
+            missingParts: missingParts.filter((p) => !localUploaded.has(p)),
+            inFlightBytes,
+            detail,
+          }),
+        );
+      };
+
+      for (let offset = 0; offset < missingParts.length; offset += batchSize) {
+        if (signal?.aborted) {
+          throw new DOMException("Upload paused", "AbortError");
+        }
+
+        const batchNumbers = missingParts.slice(offset, offset + batchSize);
+        const urlBatch = await requestS3PartUrls(uploadId, batchNumbers, { signal });
+
+        for (const already of urlBatch.alreadyUploadedParts || []) {
+          localUploaded.add(already);
+        }
+
+        const workItems = [...(urlBatch.urls || [])];
+        if (workItems.length === 0) {
+          emitUploadingProgress(`Verified ${localUploaded.size}/${totalParts} parts in S3…`);
+          continue;
+        }
+
+        const batchController = new AbortController();
+        const onOuterAbort = () => batchController.abort();
+        signal?.addEventListener("abort", onOuterAbort, { once: true });
+
+        let cursor = 0;
+        let firstFatalError = null;
+        const workerCount = Math.min(concurrency, workItems.length);
+
+        const uploadOnePart = async (item) => {
+          const { partNumber } = item;
+          let currentUrl = item.url;
+          let attempt = 0;
+
+          while (true) {
+            if (batchController.signal.aborted) {
+              throw new DOMException("Part upload aborted", "AbortError");
+            }
+            attempt += 1;
+            const { start, end } = getPartByteRange(partNumber, file.size, chunkSize);
+            const partBlob = file.slice(start, end);
+
+            try {
+              inFlightBytesByPart.set(partNumber, 0);
+              emitUploadingProgress(
+                `Uploading part ${partNumber} of ${totalParts} directly to S3…`,
+              );
+
+              const { eTag } = await uploadPartToPresignedUrl({
+                url: currentUrl,
+                partBlob,
+                partNumber,
+                signal: batchController.signal,
+                onStreamProgress: (loaded) => {
+                  inFlightBytesByPart.set(partNumber, loaded);
+                  emitUploadingProgress(
+                    `Uploading ${localUploaded.size}/${totalParts} parts to S3…`,
+                  );
+                },
+              });
+
+              inFlightBytesByPart.delete(partNumber);
+              if (eTag) completedETags.set(partNumber, eTag);
+              localUploaded.add(partNumber);
+              emitUploadingProgress(
+                `Uploaded ${localUploaded.size} of ${totalParts} parts to S3.`,
+              );
+              return;
+            } catch (error) {
+              inFlightBytesByPart.delete(partNumber);
+              if (error.name === "AbortError") {
+                throw error;
+              }
+
+              if (error instanceof ApiError && (error.status === 410 || error.status === 404)) {
+                if (!signal?.aborted) {
+                  clearResumableSession();
+                }
+                if (!firstFatalError) {
+                  firstFatalError = error;
+                }
+                batchController.abort();
+                throw error;
+              }
+
+              const isExpiredUrl =
+                error instanceof ApiError && error.payload?.isExpiredUrl === true;
+
+              if (attempt >= MAX_CHUNK_RETRIES || (!isExpiredUrl && !isRetryableChunkError(error))) {
+                if (!firstFatalError) {
+                  firstFatalError = error;
+                }
+                batchController.abort();
+                throw error;
+              }
+
+              if (isExpiredUrl) {
+                const refreshed = await requestS3PartUrls(uploadId, [partNumber], {
+                  signal: batchController.signal,
+                });
+                if (refreshed.alreadyUploadedParts?.includes(partNumber)) {
+                  localUploaded.add(partNumber);
+                  return;
+                }
+                const freshItem = refreshed.urls?.find((u) => u.partNumber === partNumber);
+                if (!freshItem?.url) {
+                  if (!firstFatalError) {
+                    firstFatalError = error;
+                  }
+                  batchController.abort();
+                  throw error;
+                }
+                currentUrl = freshItem.url;
+              }
+
+              await sleep(Math.min(4000, 1000 * 2 ** (attempt - 1)), batchController.signal);
+            }
+          }
+        };
+
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (true) {
+            if (batchController.signal.aborted) {
+              return;
+            }
+            const index = cursor;
+            cursor += 1;
+            if (index >= workItems.length) return;
+            await uploadOnePart(workItems[index]);
+          }
+        });
+
+        try {
+          const settled = await Promise.allSettled(workers);
+          if (signal?.aborted) {
+            throw new DOMException("Upload paused", "AbortError");
+          }
+          if (firstFatalError) {
+            throw firstFatalError;
+          }
+          const unexpectedRejection = settled.find(
+            (r) => r.status === "rejected" && r.reason?.name !== "AbortError",
+          );
+          if (unexpectedRejection) {
+            throw unexpectedRejection.reason;
+          }
+        } finally {
+          signal?.removeEventListener("abort", onOuterAbort);
+        }
+      }
+
+      continue;
+    }
+
+    // All parts are present in S3 ListParts -> complete multipart upload.
+    onProgress(
+      buildS3ProgressSnapshot({
+        phase: "assembling",
+        uploadId,
+        fileName: file.name,
+        fileSize: file.size,
+        chunkSize,
+        totalParts,
+        uploadStatus: "COMPLETING",
+        uploadedParts,
+        missingParts: [],
+        detail: "Completing S3 multipart upload…",
+      }),
+    );
+
+    try {
+      await completeResumableUpload(uploadId, { signal });
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+
+      if (error instanceof ApiError && error.status === 409) {
+        completeRetries += 1;
+        if (completeRetries > MAX_CHUNK_RETRIES + MAX_VERIFY_RETRIES) {
+          throw error;
+        }
+        await sleep(POLL_INTERVAL_MS, signal);
+        continue;
+      }
+
+      if (error instanceof ApiError && (error.status === 410 || error.status === 422 || error.status === 404)) {
+        clearResumableSession();
+      }
+      throw error;
+    }
+  }
+}
+
 /**
- * Runs or resumes a chunked upload from initialization through chunk upload,
- * worker verification polling, and final assembly completion.
+ * Runs or resumes a chunked/multipart upload from initialization through chunk/part upload,
+ * verification polling, and final completion.
  */
 export async function executeResumableUpload({
   file,
   savedSession = null,
   onProgress,
+  onSessionInitialized = null,
+  initSignal = undefined,
   signal,
 }) {
   if (!file) {
@@ -276,15 +668,22 @@ export async function executeResumableUpload({
     mimeType,
     expectedSize: file.size,
     expectedHash,
-    signal,
+    signal: initSignal === undefined ? signal : initSignal,
   });
 
+  onSessionInitialized?.(session);
+
   const uploadId = session.uploadId;
+  const storageProvider = session.storageProvider || "local";
   chunkSize = session.chunkSize || DEFAULT_CHUNK_SIZE;
-  totalChunks = session.totalChunks || calculateTotalChunks(file.size, chunkSize);
+  totalChunks =
+    storageProvider === "s3"
+      ? session.totalParts || calculateTotalChunks(file.size, chunkSize)
+      : session.totalChunks || calculateTotalChunks(file.size, chunkSize);
 
   const persisted = {
     uploadId,
+    storageProvider,
     idempotencyKey,
     fileName: file.name,
     fileSize: file.size,
@@ -293,37 +692,76 @@ export async function executeResumableUpload({
     expectedHash,
     chunkSize,
     totalChunks,
+    totalParts: storageProvider === "s3" ? totalChunks : undefined,
     updatedAt: Date.now(),
   };
   saveResumableSession(persisted);
 
-  if (session.status === "completed") {
+  if (signal?.aborted) {
+    throw new DOMException("Upload paused", "AbortError");
+  }
+
+  if (session.status === "completed" || session.uploadStatus === "AVAILABLE") {
     clearResumableSession();
     const finalStatus = await getUploadStatus(uploadId, { signal }).catch(() => ({
       status: "completed",
+      uploadStatus: "AVAILABLE",
+      storageProvider,
       totalChunks,
+      totalParts: totalChunks,
       uploadedChunks: Array.from({ length: totalChunks }, (_, i) => i),
+      uploadedParts: Array.from({ length: totalChunks }, (_, i) => i + 1),
       uploadingChunks: [],
       pendingVerificationChunks: [],
       missingChunks: [],
+      missingParts: [],
     }));
-    const snap = buildProgressSnapshot({
-      phase: "complete",
-      uploadId,
-      fileName: file.name,
-      fileSize: file.size,
-      chunkSize,
-      totalChunks,
-      statusPayload: finalStatus,
-      detail: "Upload verified and completed.",
-    });
+    const snap =
+      storageProvider === "s3"
+        ? buildS3ProgressSnapshot({
+            phase: "complete",
+            uploadId,
+            fileName: file.name,
+            fileSize: file.size,
+            chunkSize,
+            totalParts: totalChunks,
+            uploadStatus: "AVAILABLE",
+            uploadedParts: finalStatus.uploadedParts || Array.from({ length: totalChunks }, (_, i) => i + 1),
+            missingParts: [],
+            detail: "Upload verified and completed.",
+          })
+        : buildProgressSnapshot({
+            phase: "complete",
+            uploadId,
+            fileName: file.name,
+            fileSize: file.size,
+            chunkSize,
+            totalChunks,
+            statusPayload: finalStatus,
+            detail: "Upload verified and completed.",
+          });
     onProgress(snap);
-    return { uploadId, status: "completed", snapshot: snap };
+    return { uploadId, status: "completed", storageProvider, snapshot: snap };
   }
 
-  if (session.status === "failed" || session.status === "storage_missing") {
+  if (
+    session.status === "failed" ||
+    session.status === "aborted" ||
+    session.status === "storage_missing" ||
+    session.uploadStatus === "FAILED" ||
+    session.uploadStatus === "ABORTED"
+  ) {
     clearResumableSession();
-    throw new ApiError("This upload has failed and cannot be resumed.", 410);
+    throw new ApiError("This upload has failed or was aborted and cannot be resumed.", 410);
+  }
+
+  if (storageProvider === "s3") {
+    return executeS3MultipartUpload({
+      file,
+      session,
+      onProgress,
+      signal,
+    });
   }
 
   const verificationRejections = new Map();
@@ -624,30 +1062,112 @@ export async function executeResumableUpload({
 export async function finalizeVerifiedUpload(savedSession, { onProgress, signal } = {}) {
   const uploadId = savedSession.uploadId;
   const chunkSize = savedSession.chunkSize || DEFAULT_CHUNK_SIZE;
-  const totalChunks = savedSession.totalChunks || calculateTotalChunks(savedSession.fileSize, chunkSize);
+  const totalChunks =
+    savedSession.totalParts || savedSession.totalChunks || calculateTotalChunks(savedSession.fileSize, chunkSize);
 
   while (true) {
     const statusPayload = await getUploadStatus(uploadId, { signal });
+    const isS3 = statusPayload.storageProvider === "s3" || savedSession.storageProvider === "s3";
 
-    if (statusPayload.status === "completed") {
+    if (statusPayload.status === "completed" || statusPayload.uploadStatus === "AVAILABLE") {
       clearResumableSession();
-      const snap = buildProgressSnapshot({
-        phase: "complete",
-        uploadId,
-        fileName: savedSession.fileName,
-        fileSize: savedSession.fileSize,
-        chunkSize,
-        totalChunks,
-        statusPayload,
-        detail: "Upload verified and completed.",
-      });
+      const snap = isS3
+        ? buildS3ProgressSnapshot({
+            phase: "complete",
+            uploadId,
+            fileName: savedSession.fileName,
+            fileSize: savedSession.fileSize,
+            chunkSize,
+            totalParts: totalChunks,
+            uploadStatus: "AVAILABLE",
+            uploadedParts: statusPayload.uploadedParts || [],
+            missingParts: [],
+            detail: "Upload verified and completed.",
+          })
+        : buildProgressSnapshot({
+            phase: "complete",
+            uploadId,
+            fileName: savedSession.fileName,
+            fileSize: savedSession.fileSize,
+            chunkSize,
+            totalChunks,
+            statusPayload,
+            detail: "Upload verified and completed.",
+          });
       onProgress?.(snap);
       return { uploadId, status: "completed", snapshot: snap };
     }
 
-    if (statusPayload.status === "failed" || statusPayload.status === "storage_missing") {
+    if (
+      statusPayload.status === "failed" ||
+      statusPayload.status === "aborted" ||
+      statusPayload.status === "storage_missing" ||
+      statusPayload.uploadStatus === "FAILED" ||
+      statusPayload.uploadStatus === "ABORTED"
+    ) {
       clearResumableSession();
-      throw new ApiError("Upload failed on the server.", 410);
+      throw new ApiError("Upload failed or was aborted on the server.", 410);
+    }
+
+    if (isS3) {
+      const missingParts = statusPayload.missingParts || [];
+      if (missingParts.length > 0) {
+        return { needsFile: true, snapshot: await inspectSavedUpload(savedSession, { signal }) };
+      }
+
+      if (
+        statusPayload.uploadStatus === "COMPLETING" ||
+        statusPayload.uploadStatus === "PENDING_VERIFICATION"
+      ) {
+        onProgress?.(
+          buildS3ProgressSnapshot({
+            phase: statusPayload.uploadStatus === "COMPLETING" ? "assembling" : "verifying",
+            uploadId,
+            fileName: savedSession.fileName,
+            fileSize: savedSession.fileSize,
+            chunkSize,
+            totalParts: totalChunks,
+            uploadStatus: statusPayload.uploadStatus,
+            uploadedParts: statusPayload.uploadedParts || [],
+            missingParts: [],
+            detail:
+              statusPayload.uploadStatus === "COMPLETING"
+                ? "Finalizing S3 multipart upload…"
+                : "Verifying whole-file SHA-256 integrity on server…",
+          }),
+        );
+        await sleep(POLL_INTERVAL_MS, signal);
+        continue;
+      }
+
+      onProgress?.(
+        buildS3ProgressSnapshot({
+          phase: "assembling",
+          uploadId,
+          fileName: savedSession.fileName,
+          fileSize: savedSession.fileSize,
+          chunkSize,
+          totalParts: totalChunks,
+          uploadStatus: "COMPLETING",
+          uploadedParts: statusPayload.uploadedParts || [],
+          missingParts: [],
+          detail: "Completing S3 multipart upload…",
+        }),
+      );
+
+      try {
+        await completeResumableUpload(uploadId, { signal });
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 409) {
+          await sleep(POLL_INTERVAL_MS, signal);
+          continue;
+        }
+        if (error instanceof ApiError && (error.status === 410 || error.status === 422 || error.status === 404)) {
+          clearResumableSession();
+        }
+        throw error;
+      }
+      continue;
     }
 
     if (statusPayload.missingChunks.length > 0) {

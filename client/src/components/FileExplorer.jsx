@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchFileBlobUrl } from "../api/uploadsApi.js";
+import { fetchFileBlobUrl, getFileDownloadUrl } from "../api/uploadsApi.js";
 import {
   STATUS_META,
   formatBytes,
@@ -24,6 +24,17 @@ function FileThumb({ file }) {
     let objectUrl = "";
     const controller = new AbortController();
 
+    if (file.storageProvider === "s3") {
+      getFileDownloadUrl(file.id, { inline: true, signal: controller.signal })
+        .then(({ url }) => setThumbUrl(url))
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setThumbUrl("");
+          }
+        });
+      return () => controller.abort();
+    }
+
     fetchFileBlobUrl(file.id, { inline: true, signal: controller.signal })
       .then((url) => {
         objectUrl = url;
@@ -41,7 +52,7 @@ function FileThumb({ file }) {
         URL.revokeObjectURL(objectUrl);
       }
     };
-  }, [file.id, isCompletedImage]);
+  }, [file.id, file.storageProvider, isCompletedImage]);
 
   if (isCompletedImage && thumbUrl) {
     return (
@@ -166,7 +177,9 @@ function StatusPill({ file }) {
   const chunkInfo =
     file.totalChunks && file.status !== "completed" && file.verifiedChunks !== null
       ? ` ${file.verifiedChunks}/${file.totalChunks}`
-      : "";
+      : file.totalParts && file.status !== "completed"
+        ? ` ${file.totalParts} parts`
+        : "";
   return (
     <span className={`status-pill tone-${meta.tone}`}>
       <span className="status-dot" aria-hidden="true" />

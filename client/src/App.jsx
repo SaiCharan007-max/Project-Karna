@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  abortS3Upload,
   deleteFile,
   fetchFileForDownload,
+  getFileDownloadUrl,
+  getUploadConfig,
   listFiles,
   renameFile,
   uploadStandardFile,
@@ -52,6 +55,7 @@ function Workspace() {
   const pendingQueueRef = useRef([]);
   const isDrainingQueueRef = useRef(false);
   const cancelledIdsRef = useRef(new Set());
+  const activePhaseRef = useRef(new Map());
 
   const [activePage, setActivePage] = useState("overview");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -64,6 +68,10 @@ function Workspace() {
   const [sortOrder, setSortOrder] = useState("desc");
   const [viewMode, setViewMode] = useState("grid");
   const [uploadMode, setUploadMode] = useState("auto");
+  const [storageConfig, setStorageConfig] = useState({
+    storageProvider: "local",
+    chunkSize: DEFAULT_CHUNK_SIZE,
+  });
 
   const [files, setFiles] = useState([]);
   const [totalFiles, setTotalFiles] = useState(0);
@@ -124,6 +132,20 @@ function Workspace() {
 
   useEffect(() => {
     const controller = new AbortController();
+    getUploadConfig({ signal: controller.signal })
+      .then((cfg) => {
+        if (cfg?.storageProvider) {
+          setStorageConfig(cfg);
+        }
+      })
+      .catch(() => {
+        // Default gracefully to local config if unavailable.
+      });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
     fetchFilesList(controller.signal);
     return () => controller.abort();
   }, [fetchFilesList]);
@@ -171,6 +193,7 @@ function Workspace() {
           {
             localId,
             file: null,
+            storageProvider: saved.storageProvider || "local",
             savedSession: saved,
             uploadId: saved.uploadId,
             fileName: saved.fileName,
@@ -242,17 +265,23 @@ function Workspace() {
       const controller = new AbortController();
       abortMapRef.current.set(localId, controller);
 
+      let resolvedSession = savedSession || null;
+      const setPhase = (phase) => activePhaseRef.current.set(localId, phase);
+
       try {
         const useStandard =
-          targetFile.size === 0 ||
-          (mode === "standard" && !savedSession && targetFile.size < DEFAULT_CHUNK_SIZE);
+          storageConfig.storageProvider !== "s3" &&
+          (targetFile.size === 0 ||
+            (mode === "standard" && !savedSession && targetFile.size < DEFAULT_CHUNK_SIZE));
 
         if (useStandard) {
+          setPhase("hashing");
           updateTransfer(localId, {
             phase: "hashing",
             detail: "Calculating file SHA-256…",
           });
           const hash = await hashBlob(targetFile, { signal: controller.signal });
+          setPhase("uploading");
           updateTransfer(localId, {
             phase: "uploading",
             detail: "Uploading via multipart stream…",
@@ -284,13 +313,24 @@ function Workspace() {
           file: targetFile,
           savedSession,
           signal: controller.signal,
+          // On user Cancel during POST /files/uploads, allow the small init response
+          // to resolve so we receive the created uploadId and can abort it cleanly.
+          initSignal: null,
+          onSessionInitialized: (session) => {
+            resolvedSession = session;
+            if (cancelledIdsRef.current.has(localId)) {
+              controller.abort();
+            }
+          },
           onProgress: (snap) => {
+            setPhase(snap.phase);
             if (snap.uploadId && !refreshedInit) {
               refreshedInit = true;
               refreshFiles();
             }
             updateTransfer(localId, {
               uploadId: snap.uploadId,
+              storageProvider: snap.storageProvider || storageConfig.storageProvider,
               totalChunks: snap.totalChunks,
               uploadedChunks: snap.uploadedChunks,
               verifiedBytes: snap.verifiedBytes,
@@ -314,6 +354,25 @@ function Workspace() {
         });
         refreshFiles();
       } catch (err) {
+        if (cancelledIdsRef.current.has(localId)) {
+          if (resolvedSession?.uploadId) {
+            try {
+              if ((resolvedSession.storageProvider || storageConfig.storageProvider) === "s3") {
+                await abortS3Upload(resolvedSession.uploadId);
+              } else {
+                await deleteFile(resolvedSession.uploadId);
+              }
+              refreshFiles();
+            } catch {
+              // Ignore cleanup errors if already aborted/removed
+            }
+          }
+          const latestSaved = loadResumableSession();
+          if (resolvedSession?.uploadId && resolvedSession.uploadId === latestSaved?.uploadId) {
+            clearResumableSession();
+          }
+          return;
+        }
         if (err.name === "AbortError") {
           const latestSaved = loadResumableSession();
           updateTransfer(localId, {
@@ -331,9 +390,10 @@ function Workspace() {
         });
       } finally {
         abortMapRef.current.delete(localId);
+        activePhaseRef.current.delete(localId);
       }
     },
-    [refreshFiles, updateTransfer],
+    [refreshFiles, storageConfig.storageProvider, updateTransfer],
   );
 
   const drainQueue = useCallback(async () => {
@@ -369,11 +429,12 @@ function Workspace() {
         const localId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
         const matchesSaved = doesFileMatchSession(candidate, currentSaved);
         const isStandardSingleShot =
-          candidate.size === 0 ||
-          (uploadMode === "standard" && !matchesSaved && candidate.size < DEFAULT_CHUNK_SIZE);
+          storageConfig.storageProvider !== "s3" &&
+          (candidate.size === 0 ||
+            (uploadMode === "standard" && !matchesSaved && candidate.size < DEFAULT_CHUNK_SIZE));
         const totalChunks = isStandardSingleShot
           ? 0
-          : calculateTotalChunks(candidate.size, DEFAULT_CHUNK_SIZE);
+          : calculateTotalChunks(candidate.size, storageConfig.chunkSize || DEFAULT_CHUNK_SIZE);
 
         setTransfers((prev) => [
           ...prev,
@@ -381,6 +442,9 @@ function Workspace() {
             localId,
             file: candidate,
             mode: uploadMode,
+            storageProvider: matchesSaved
+              ? currentSaved.storageProvider || storageConfig.storageProvider
+              : storageConfig.storageProvider,
             savedSession: matchesSaved ? currentSaved : null,
             uploadId: matchesSaved ? currentSaved.uploadId : null,
             fileName: candidate.name,
@@ -408,7 +472,7 @@ function Workspace() {
 
       drainQueue();
     },
-    [drainQueue, uploadMode],
+    [drainQueue, storageConfig.chunkSize, storageConfig.storageProvider, uploadMode],
   );
 
   const handlePauseTransfer = (localId) => {
@@ -434,12 +498,22 @@ function Workspace() {
   const handleCancelTransfer = async (localId) => {
     cancelledIdsRef.current.add(localId);
     pendingQueueRef.current = pendingQueueRef.current.filter((entry) => entry.localId !== localId);
-    abortMapRef.current.get(localId)?.abort();
+    const activePhase = activePhaseRef.current.get(localId);
     const item = transfers.find((t) => t.localId === localId);
+
+    // If POST /files/uploads is currently in flight, let init finish so startSingleTransfer
+    // learns the created uploadId and aborts it cleanly on the server and S3.
+    if (activePhase !== "initializing" || item?.uploadId) {
+      abortMapRef.current.get(localId)?.abort();
+    }
 
     if (item?.uploadId && item.phase !== "complete") {
       try {
-        await deleteFile(item.uploadId);
+        if (item.storageProvider === "s3" || item.savedSession?.storageProvider === "s3") {
+          await abortS3Upload(item.uploadId);
+        } else {
+          await deleteFile(item.uploadId);
+        }
         refreshFiles();
       } catch {
         // Ignore if already removed or currently assembling
@@ -460,6 +534,18 @@ function Workspace() {
     if (file.status !== "completed") return;
     setActionNotice("");
     try {
+      if (file.storageProvider === "s3") {
+        const { url } = await getFileDownloadUrl(file.id, { inline: false });
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = file.name;
+        link.rel = "noopener noreferrer";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        return;
+      }
+
       const response = await fetchFileForDownload(file.id);
       const blob = await response.blob();
       const objectUrl = URL.createObjectURL(blob);
@@ -646,6 +732,7 @@ function Workspace() {
             <UploadsPage
               transfers={transfers}
               uploadMode={uploadMode}
+              storageProvider={storageConfig.storageProvider}
               onUploadModeChange={setUploadMode}
               onDropFiles={enqueueFiles}
               onPause={handlePauseTransfer}

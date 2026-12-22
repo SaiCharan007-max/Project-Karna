@@ -19,41 +19,107 @@ CREATE TABLE uploads (
     actual_hash TEXT,
 
     storage_path TEXT,
+    storage_provider TEXT NOT NULL DEFAULT 'local',
+    bucket TEXT,
+    storage_key TEXT,
+    s3_upload_id TEXT,
 
     status TEXT NOT NULL,
+    upload_status TEXT,
 
     idempotency_key UUID NOT NULL UNIQUE,
 
-    -- Only set for chunked uploads; NULL for normal Busboy uploads.
+    -- Only set for chunked/multipart uploads; NULL for normal Busboy uploads.
     chunk_size BIGINT,
     total_chunks INTEGER,
+    total_parts INTEGER,
+    attempt_id UUID,
 
-    -- Set while status = 'assembling'. Changes whenever a new assembler takes
-    -- over, so an assembler that lost ownership cannot complete or revert.
+    -- Set while status = 'assembling'. Changes whenever a new assembler/verifier
+    -- takes over, so a stale worker cannot complete or revert.
     assembly_token UUID,
+    verification_attempts INTEGER NOT NULL DEFAULT 0,
 
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    verified_at TIMESTAMPTZ,
+    aborted_at TIMESTAMPTZ,
 
     CONSTRAINT uploads_status_check CHECK (
-        status IN ('initiated', 'in_progress', 'assembling', 'completed', 'failed', 'storage_missing')
+        status IN ('initiated', 'in_progress', 'assembling', 'completed', 'failed', 'storage_missing', 'aborted')
     ),
 
-    -- Chunked uploads have both values; normal uploads have neither.
-    -- (A CHECK that evaluates to NULL passes, hence the IS NULL comparison.)
+    CONSTRAINT uploads_storage_provider_check CHECK (
+        storage_provider IN ('local', 's3')
+    ),
+
+    CONSTRAINT uploads_upload_status_check CHECK (
+        upload_status IS NULL
+        OR upload_status IN (
+            'INITIATING',
+            'UPLOADING',
+            'COMPLETING',
+            'PENDING_VERIFICATION',
+            'AVAILABLE',
+            'ABORTED',
+            'FAILED'
+        )
+    ),
+
+    -- Local chunked uploads have chunk_size + total_chunks; normal Busboy uploads have neither;
+    -- S3 multipart uploads have chunk_size + total_parts (and keep total_chunks NULL).
     CONSTRAINT uploads_chunk_layout_check CHECK (
-        (chunk_size IS NULL) = (total_chunks IS NULL)
-        AND (chunk_size IS NULL OR (chunk_size > 0 AND total_chunks > 0))
+        (
+            storage_provider = 'local'
+            AND (chunk_size IS NULL) = (total_chunks IS NULL)
+            AND (chunk_size IS NULL OR (chunk_size > 0 AND total_chunks > 0))
+        )
+        OR (
+            storage_provider = 's3'
+            AND total_chunks IS NULL
+            AND chunk_size IS NOT NULL
+            AND chunk_size > 0
+            AND total_parts IS NOT NULL
+            AND total_parts > 0
+            AND total_parts <= 10000
+        )
+    ),
+
+    CONSTRAINT uploads_s3_metadata_check CHECK (
+        storage_provider = 'local'
+        OR (
+            bucket IS NOT NULL
+            AND storage_key IS NOT NULL
+            AND attempt_id IS NOT NULL
+            AND total_parts IS NOT NULL
+            AND total_parts > 0
+            AND total_parts <= 10000
+            AND chunk_size IS NOT NULL
+            AND chunk_size > 0
+            AND upload_status IS NOT NULL
+        )
     ),
 
     CONSTRAINT uploads_assembly_token_check CHECK (
         assembly_token IS NULL OR status = 'assembling'
+    ),
+
+    CONSTRAINT uploads_verification_attempts_check CHECK (
+        verification_attempts >= 0
     )
 );
 
 -- Stale-assembly claim, pending/completed upload recovery.
 CREATE INDEX uploads_status_updated_at_idx ON uploads (status, updated_at);
 CREATE INDEX uploads_owner_id_created_at_idx ON uploads (owner_id, created_at DESC);
+CREATE UNIQUE INDEX uploads_s3_bucket_storage_key_uidx
+    ON uploads (bucket, storage_key)
+    WHERE storage_key IS NOT NULL;
+CREATE INDEX uploads_s3_status_updated_at_idx
+    ON uploads (storage_provider, upload_status, updated_at)
+    WHERE storage_provider = 's3';
+CREATE INDEX uploads_owner_provider_status_idx
+    ON uploads (owner_id, storage_provider, status);
 
 CREATE TABLE upload_chunks (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

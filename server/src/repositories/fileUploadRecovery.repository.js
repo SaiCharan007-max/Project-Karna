@@ -44,6 +44,7 @@ export const getUnfinishedFiles = async (staleSeconds = 60) => {
         updated_at
       FROM uploads
       WHERE status = 'in_progress'
+        AND storage_provider = 'local'
         -- Chunked uploads have no single temp file; they are recovered
         -- by the chunk verification worker instead.
         AND total_chunks IS NULL
@@ -75,6 +76,7 @@ export const lockUnfinishedFileForRecovery = async (client, fileId, staleSeconds
       FROM uploads
       WHERE id = $1
         AND status = 'in_progress'
+        AND storage_provider = 'local'
         AND total_chunks IS NULL
         AND updated_at < NOW() - make_interval(secs => $2)
       FOR UPDATE SKIP LOCKED
@@ -103,6 +105,7 @@ export const getCompletedFiles = async (staleSeconds = 60) => {
         updated_at
       FROM uploads
       WHERE status = 'completed'
+        AND storage_provider = 'local'
         AND updated_at < NOW() - make_interval(secs => $1)
       ORDER BY updated_at ASC;
     `,
@@ -129,6 +132,7 @@ export const lockCompletedFileForAudit = async (client, fileId) => {
       FROM uploads
       WHERE id = $1
         AND status = 'completed'
+        AND storage_provider = 'local'
       FOR UPDATE SKIP LOCKED
     `,
     [fileId],

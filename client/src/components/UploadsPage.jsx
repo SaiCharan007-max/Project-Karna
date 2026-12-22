@@ -17,6 +17,7 @@ const PHASE_LABEL = {
 export function UploadsPage({
   transfers,
   uploadMode,
+  storageProvider = "local",
   onUploadModeChange,
   onDropFiles,
   onPause,
@@ -43,10 +44,15 @@ export function UploadsPage({
         <header className="surface-card-header">
           <div>
             <h3>Upload Files</h3>
-            <span>Choose resumable 64 MiB chunked transfer or single-request multipart upload</span>
+            <span>
+              {storageProvider === "s3"
+                ? "Direct-to-S3 64 MiB multipart upload with SHA-256 verification"
+                : "Choose resumable 64 MiB chunked transfer or single-request multipart upload"}
+            </span>
           </div>
 
-          <div className="mode-toggle" role="group" aria-label="Upload protocol">
+          {storageProvider !== "s3" && (
+            <div className="mode-toggle" role="group" aria-label="Upload protocol">
             <button
               type="button"
               className={uploadMode === "auto" ? "is-active" : ""}
@@ -62,6 +68,7 @@ export function UploadsPage({
               Normal Multipart (&lt; 64 MiB)
             </button>
           </div>
+          )}
         </header>
 
         <input
@@ -97,9 +104,11 @@ export function UploadsPage({
           </div>
           <h4>Drop files here to upload</h4>
           <p>
-            {uploadMode === "standard"
-              ? "Streams via Busboy multipart upload with SHA-256 integrity validation (files >= 64 MiB automatically use resumable chunks)."
-              : "Computes SHA-256, splits into 64 MiB binary chunks, persists resume state in localStorage, and verifies via BullMQ workers."}
+            {storageProvider === "s3"
+              ? "Computes SHA-256 incrementally, splits into 64 MiB parts, uploads concurrently via presigned S3 URLs, and verifies whole-file integrity on the server."
+              : uploadMode === "standard"
+                ? "Streams via Busboy multipart upload with SHA-256 integrity validation (files >= 64 MiB automatically use resumable chunks)."
+                : "Computes SHA-256, splits into 64 MiB binary chunks, persists resume state in localStorage, and verifies via BullMQ workers."}
           </p>
           <button
             type="button"
@@ -159,7 +168,8 @@ export function UploadsPage({
                         {item.totalChunks > 0 && item.phase !== "complete" && (
                           <>
                             {" "}
-                            · {item.uploadedChunks?.length || 0}/{item.totalChunks} chunks verified
+                            · {item.uploadedChunks?.length || 0}/{item.totalChunks}{" "}
+                            {item.storageProvider === "s3" ? "parts uploaded" : "chunks verified"}
                           </>
                         )}
                       </span>
@@ -265,7 +275,9 @@ export function UploadsPage({
                       {formatBytes(file.size)}
                       {file.totalChunks
                         ? ` · ${file.verifiedChunks || 0}/${file.totalChunks} chunks`
-                        : ""}{" "}
+                        : file.totalParts
+                          ? ` · ${file.totalParts} parts`
+                          : ""}{" "}
                       · {formatDate(file.createdAt)}
                     </span>
                   </div>

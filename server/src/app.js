@@ -38,7 +38,7 @@ export const createApp = ({ authenticate = requireAuth } = {}) => {
     app.use(bodyParser.json());
 
     app.use("/", healthRoutes);
-    app.use("/files", authenticate, fileRoutes, fileRetrievalRoutes, chunksRoutes);
+    app.use("/files", authenticate, fileRoutes, chunksRoutes, fileRetrievalRoutes);
 
     app.use(errorHandler);
 

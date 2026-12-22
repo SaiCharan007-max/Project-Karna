@@ -49,7 +49,8 @@ export const STATUS_META = {
   completed: { label: "Stored", tone: "success" },
   initiated: { label: "Initialized", tone: "info" },
   in_progress: { label: "Uploading", tone: "info" },
-  assembling: { label: "Assembling", tone: "info" },
+  assembling: { label: "Verifying", tone: "info" },
   failed: { label: "Failed", tone: "danger" },
+  aborted: { label: "Aborted", tone: "neutral" },
   storage_missing: { label: "Missing file", tone: "warning" },
 };

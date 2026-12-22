@@ -35,6 +35,13 @@ export const migration003File = path.join(
     "migrations",
     "003_upload_owner_id.sql",
 );
+export const migration004File = path.join(
+    serverRoot,
+    "src",
+    "database",
+    "migrations",
+    "004_s3_multipart_uploads.sql",
+);
 export const preMigrationSchemaFile = path.join(
     serverRoot,
     "tests",
@@ -83,6 +90,9 @@ export const setUpSharedPoolSchema = async () => {
     await createSchema(schema);
 
     process.env.PGOPTIONS = `-c search_path=${schema}`;
+    // Isolate test suites from developer .env STORAGE_PROVIDER so local tests
+    // never attempt real S3 calls; S3 tests explicitly set STORAGE_PROVIDER='s3' with mocks.
+    process.env.STORAGE_PROVIDER = "local";
 
     const { default: pool } = await import("../../src/config/db.js");
     await pool.query(await fs.readFile(schemaFile, "utf8"));

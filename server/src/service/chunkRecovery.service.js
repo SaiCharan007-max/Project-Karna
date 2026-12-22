@@ -18,6 +18,7 @@ import {
     storagePath,
     verifyFile,
 } from "../utils/storage.utils.js";
+import { recoverS3Uploads } from "./s3Verification.service.js";
 
 const TERMINAL_STATUSES = new Set(["completed", "failed", "storage_missing"]);
 const MAX_CONSECUTIVE_HEARTBEAT_ERRORS = 2;
@@ -314,6 +315,7 @@ export const recoverUploads = async ({
         expiredUploadsFailed: 0,
         missingChunksReset: 0,
         missingCompletedMarked: 0,
+        s3: null,
         errors: [],
     };
 
@@ -381,6 +383,9 @@ export const recoverUploads = async ({
             console.error("[recovery] Failed checking completed upload file:", upload.storage_path, error.message);
         }
     }
+
+    // 6. Recover and verify S3 multipart uploads (stale initiating/completing, pending verification, expired, pending aborts).
+    summary.s3 = await recoverS3Uploads({ staleUploadTtlSeconds });
 
     return summary;
 };

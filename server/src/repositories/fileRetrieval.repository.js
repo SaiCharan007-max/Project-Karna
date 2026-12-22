@@ -32,6 +32,8 @@ export const listFiles = async ({
 
     if (status === "active") {
         conditions.push(`u.status IN ('initiated', 'in_progress', 'assembling')`);
+    } else if (status === "aborted") {
+        conditions.push(`u.status = 'aborted'`);
     } else if (status && status !== "all") {
         params.push(status);
         conditions.push(`u.status = $${params.length}`);
@@ -58,8 +60,11 @@ export const listFiles = async ({
             u.total_size,
             u.actual_hash,
             u.status,
+            u.upload_status,
+            u.storage_provider,
             u.chunk_size,
             u.total_chunks,
+            u.total_parts,
             u.created_at,
             u.updated_at,
             (
@@ -113,10 +118,16 @@ export const getFileById = async (fileId, ownerId = null) => {
             u.total_size,
             u.actual_hash,
             u.storage_path,
+            u.storage_provider,
+            u.bucket,
+            u.storage_key,
+            u.s3_upload_id,
             u.status,
+            u.upload_status,
             u.extension,
             u.chunk_size,
             u.total_chunks,
+            u.total_parts,
             u.created_at,
             u.updated_at,
             (
@@ -206,7 +217,7 @@ export const lockUploadForDelete = async (client, fileId, ownerId = null) => {
     const params = [fileId];
     const ownerClause = ownerId ? (params.push(ownerId), "AND owner_id = $2") : "";
     const result = await client.query(
-        `SELECT id, owner_id, status, storage_path, extension
+        `SELECT id, owner_id, status, upload_status, storage_provider, bucket, storage_key, s3_upload_id, storage_path, extension
         FROM uploads
         WHERE id = $1
             ${ownerClause}

@@ -536,7 +536,8 @@ export const claimStaleAssemblingUpload = async (timeoutSeconds = 120) => {
         `WITH stale AS (
             SELECT id, assembly_token
             FROM uploads
-            WHERE status = 'assembling'
+            WHERE storage_provider = 'local'
+                AND status = 'assembling'
                 AND updated_at < NOW() - make_interval(secs => $1)
             ORDER BY updated_at ASC
             LIMIT 1
@@ -567,7 +568,8 @@ export const claimReadyToAssembleUpload = async (idleSeconds = 120) => {
         `WITH ready AS (
             SELECT u.id
             FROM uploads u
-            WHERE u.total_chunks IS NOT NULL
+            WHERE u.storage_provider = 'local'
+                AND u.total_chunks IS NOT NULL
                 AND u.status = 'in_progress'
                 AND u.updated_at < NOW() - make_interval(secs => $1)
                 AND NOT EXISTS (
@@ -611,7 +613,8 @@ export const claimExpiredChunkedUpload = async (ttlSeconds) => {
         const candidate = await client.query(
             `SELECT u.id
             FROM uploads u
-            WHERE u.total_chunks IS NOT NULL
+            WHERE u.storage_provider = 'local'
+                AND u.total_chunks IS NOT NULL
                 AND u.status IN ('initiated', 'in_progress')
                 AND NOT EXISTS (
                     SELECT 1
@@ -732,6 +735,7 @@ export const getCompletedChunkedUploads = async () => {
         `SELECT id, storage_path, expected_size, expected_hash, total_size, actual_hash
         FROM uploads
         WHERE status = 'completed'
+            AND storage_provider = 'local'
             AND total_chunks IS NOT NULL`
     );
     return result.rows;

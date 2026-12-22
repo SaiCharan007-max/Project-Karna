@@ -12,6 +12,7 @@ import {
     CLEANUP_TEMP_FILES_JOB,
     RECOVER_UPLOADS_JOB,
     VERIFY_CHUNKS_JOB,
+    VERIFY_S3_UPLOADS_JOB,
 } from "../constants/chunkVerificationJobs.js";
 
 const MINUTE = 60 * 1000;
@@ -98,6 +99,7 @@ export const reconcileSchedulers = async ({
                 // so work recorded in PostgreSQL during an outage does not wait for the next tick.
                 if (triggerRecovery) {
                     await chunkQueue.add(VERIFY_CHUNKS_JOB, {}, CHUNK_VERIFICATION_JOB_OPTIONS);
+                    await chunkQueue.add(VERIFY_S3_UPLOADS_JOB, {}, CHUNK_VERIFICATION_JOB_OPTIONS);
                     await chunkQueue.add(RECOVER_UPLOADS_JOB, {}, MAINTENANCE_JOB_OPTIONS);
                 }
             })(),

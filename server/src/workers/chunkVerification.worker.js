@@ -2,11 +2,13 @@ import { Worker } from "bullmq";
 
 import { createWorkerConnectionOptions } from "../config/bullmq.js";
 import { verifyPendingChunks } from "../service/chunkVerification.service.js";
+import { verifyPendingS3Uploads } from "../service/s3Verification.service.js";
 import { cleanupTempFiles, recoverUploads } from "../service/chunkRecovery.service.js";
 import {
     CLEANUP_TEMP_FILES_JOB,
     RECOVER_UPLOADS_JOB,
     VERIFY_CHUNKS_JOB,
+    VERIFY_S3_UPLOADS_JOB,
 } from "../constants/chunkVerificationJobs.js";
 
 // Conservative concurrency (3): maintenance jobs (recover-uploads and
@@ -25,6 +27,8 @@ export const createChunkVerificationWorker = ({
             switch (job.name) {
                 case VERIFY_CHUNKS_JOB:
                     return verifyPendingChunks();
+                case VERIFY_S3_UPLOADS_JOB:
+                    return verifyPendingS3Uploads();
                 case RECOVER_UPLOADS_JOB:
                     return recoverUploads(job.data || {});
                 case CLEANUP_TEMP_FILES_JOB:

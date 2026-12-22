@@ -26,6 +26,14 @@ export const getFileMetadata = asyncHandler(async (req, res) => {
     res.status(200).json(file);
 });
 
+export const getDownloadUrl = asyncHandler(async (req, res) => {
+    const inline = req.query.inline === "1" || req.query.disposition === "inline";
+    const result = await fileRetrievalService.getDownloadUrl(req.params.id, req.user.id, {
+        inline,
+    });
+    res.status(200).json(result);
+});
+
 export const renameFile = asyncHandler(async (req, res) => {
     const updated = await fileRetrievalService.renameFile(req.params.id, req.body?.name, req.user.id);
     res.status(200).json(updated);

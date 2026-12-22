@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
-import { fetchFileBlobUrl, fetchFileForDownload, getFileMetadata } from "../api/uploadsApi.js";
+import {
+  fetchFileBlobUrl,
+  fetchFileForDownload,
+  getFileDownloadUrl,
+  getFileMetadata,
+} from "../api/uploadsApi.js";
 import {
   STATUS_META,
   formatBytes,
@@ -49,7 +54,11 @@ export function FilePreviewModal({ file, onClose, onDownload, onInspect }) {
     setTextContent(null);
     setTextError("");
 
-    fetchFileForDownload(file.id, { signal: controller.signal })
+    fetchFileForDownload(file.id, {
+      inline: true,
+      storageProvider: file.storageProvider,
+      signal: controller.signal,
+    })
       .then((res) => res.text())
       .then(setTextContent)
       .catch((err) => {
@@ -71,6 +80,17 @@ export function FilePreviewModal({ file, onClose, onDownload, onInspect }) {
 
     let objectUrl = "";
     const controller = new AbortController();
+
+    if (file.storageProvider === "s3") {
+      getFileDownloadUrl(file.id, { inline: true, signal: controller.signal })
+        .then(({ url }) => setMediaUrl(url))
+        .catch((err) => {
+          if (err.name !== "AbortError") {
+            setMediaError(err.message || "Unable to load preview from S3.");
+          }
+        });
+      return () => controller.abort();
+    }
 
     fetchFileBlobUrl(file.id, { inline: true, signal: controller.signal })
       .then((url) => {
@@ -316,11 +336,13 @@ export function FileDetailsDrawer({ file, onClose, onDownload, onRename, onDelet
             <dt>Modified</dt>
             <dd>{formatDate(info.updatedAt)}</dd>
           </div>
-          {info.totalChunks !== null && (
+          {(info.totalChunks !== null || info.totalParts !== null) && (
             <div>
-              <dt>Chunks</dt>
+              <dt>{info.storageProvider === "s3" ? "S3 Parts" : "Chunks"}</dt>
               <dd className="tabular-num">
-                {info.verifiedChunks ?? 0} / {info.totalChunks} verified ({formatBytes(info.chunkSize || 0)})
+                {info.storageProvider === "s3"
+                  ? `${info.totalParts || 0} parts (${formatBytes(info.chunkSize || 0)}/part)`
+                  : `${info.verifiedChunks ?? 0} / ${info.totalChunks} verified (${formatBytes(info.chunkSize || 0)})`}
               </dd>
             </div>
           )}

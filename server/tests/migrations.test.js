@@ -195,3 +195,60 @@ test("migration 003 adds nullable owner_id column and index idempotently", async
         assert.equal(idx.rowCount, 1);
     });
 });
+
+test("migration 004 adds S3 multipart metadata, preserves local rows, and is idempotent", async () => {
+    const { migration002File, migration003File, migration004File } = await import("./helpers/testDb.js");
+    const migration001 = await fs.readFile(migration001File, "utf8");
+    const migration002 = await fs.readFile(migration002File, "utf8");
+    const migration003 = await fs.readFile(migration003File, "utf8");
+    const migration004 = await fs.readFile(migration004File, "utf8");
+
+    await withPreMigrationSchema(async (client, schema) => {
+        const { rows } = await insertUpload(client, "completed");
+
+        await client.query(migration001);
+        await client.query(migration002);
+        await client.query(migration003);
+        await client.query(migration004);
+        await client.query(migration004);
+
+        const kept = await client.query(
+            `SELECT storage_provider, status FROM uploads WHERE id = $1`,
+            [rows[0].id],
+        );
+        assert.equal(kept.rows[0].storage_provider, "local");
+        assert.equal(kept.rows[0].status, "completed");
+
+        // Valid S3 row passes constraints.
+        await client.query(
+            `INSERT INTO uploads (
+                original_name, owner_id, expected_size, expected_hash,
+                storage_provider, bucket, storage_key, attempt_id,
+                chunk_size, total_parts, status, upload_status, idempotency_key
+            ) VALUES (
+                'video.mp4', gen_random_uuid(), 100, $1,
+                's3', 'karna-user-storage-412807292894', 'users/u/files/f/attempts/a', gen_random_uuid(),
+                67108864, 1, 'initiated', 'INITIATING', gen_random_uuid()
+            )`,
+            ["a".repeat(64)],
+        );
+
+        // S3 row missing required metadata fails constraint.
+        await assert.rejects(
+            client.query(
+                `INSERT INTO uploads (
+                    original_name, storage_provider, status, idempotency_key
+                ) VALUES ('bad.bin', 's3', 'initiated', gen_random_uuid())`,
+            ),
+            { code: "23514" },
+        );
+
+        const idx = await client.query(
+            `SELECT indexname
+             FROM pg_indexes
+             WHERE schemaname = $1 AND tablename = 'uploads' AND indexname = 'uploads_s3_bucket_storage_key_uidx'`,
+            [schema],
+        );
+        assert.equal(idx.rowCount, 1);
+    });
+});

@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import * as fileRetrievalRepo from "../repositories/fileRetrieval.repository.js";
+import * as s3UploadsService from "./s3Uploads.service.js";
+import defaultS3Adapter from "../storage/s3StorageAdapter.js";
 import AppError from "../utils/AppError.js";
 import { storagePath } from "../utils/storage.utils.js";
 
@@ -19,6 +21,7 @@ const ALLOWED_STATUS_FILTERS = new Set([
     "completed",
     "failed",
     "storage_missing",
+    "aborted",
 ]);
 
 const assertValidId = (fileId) => {
@@ -34,7 +37,7 @@ const isInsideDirectory = (targetPath, rootDir) => {
     return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
 };
 
-// Never expose internal filesystem paths (storage_path) or internal tokens to clients.
+// Never expose internal filesystem paths (storage_path), S3 keys/buckets, or internal tokens to clients.
 const toFileDto = (row) => ({
     id: row.id,
     name: row.original_name,
@@ -44,8 +47,11 @@ const toFileDto = (row) => ({
     expectedSize: row.expected_size !== null ? Number(row.expected_size) : null,
     hash: row.actual_hash || row.expected_hash || null,
     status: row.status,
+    uploadStatus: row.upload_status || null,
+    storageProvider: row.storage_provider || "local",
     chunkSize: row.chunk_size !== null ? Number(row.chunk_size) : null,
     totalChunks: row.total_chunks !== null ? Number(row.total_chunks) : null,
+    totalParts: row.total_parts !== null && row.total_parts !== undefined ? Number(row.total_parts) : null,
     verifiedChunks: row.verified_chunks !== undefined ? Number(row.verified_chunks) : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -124,6 +130,17 @@ export const getFileById = async (fileId, ownerId = null) => {
 
     if (fileData.status === "storage_missing") {
         throw new AppError("File is no longer available", 404);
+    }
+
+    if (fileData.status === "aborted") {
+        throw new AppError("File upload was aborted", 410);
+    }
+
+    if (fileData.storage_provider === "s3") {
+        throw new AppError(
+            "S3 files must be downloaded via /files/:id/download-url",
+            400,
+        );
     }
 
     if (fileData.status !== "completed" || !fileData.storage_path) {
@@ -209,7 +226,11 @@ const removeFileIfInsideStorage = async (targetPath) => {
     }
 };
 
-export const deleteFile = async (fileId, ownerId = null) => {
+export const getDownloadUrl = async (fileId, ownerId = null, { inline = false } = {}) => {
+    return s3UploadsService.getS3DownloadUrl(fileId, ownerId, { inline });
+};
+
+export const deleteFile = async (fileId, ownerId = null, { s3Adapter = defaultS3Adapter } = {}) => {
     assertValidId(fileId);
     const client = await fileRetrievalRepo.beginTransaction();
 
@@ -225,11 +246,31 @@ export const deleteFile = async (fileId, ownerId = null) => {
 
         await fileRetrievalRepo.deleteUploadRow(client, fileId, ownerId);
 
-        // Remove physical storage files while holding the DB lock so filesystem errors
-        // roll back the DB delete cleanly instead of leaving orphaned files behind.
-        await removeFileIfInsideStorage(upload.storage_path);
-        await removeFileIfInsideStorage(storagePath("temp", `${fileId}.tmp`));
-        await fs.promises.rm(storagePath("chunks", fileId), { recursive: true, force: true });
+        if (upload.storage_provider === "s3") {
+            if (upload.upload_status === "AVAILABLE" && upload.bucket && upload.storage_key) {
+                await s3Adapter.deleteObject({
+                    bucket: upload.bucket,
+                    key: upload.storage_key,
+                });
+            } else if (
+                upload.s3_upload_id &&
+                upload.bucket &&
+                upload.storage_key &&
+                (upload.upload_status === "INITIATING" || upload.upload_status === "UPLOADING")
+            ) {
+                await s3Adapter.abortMultipartUpload({
+                    bucket: upload.bucket,
+                    key: upload.storage_key,
+                    uploadId: upload.s3_upload_id,
+                });
+            }
+        } else {
+            // Remove physical storage files while holding the DB lock so filesystem errors
+            // roll back the DB delete cleanly instead of leaving orphaned files behind.
+            await removeFileIfInsideStorage(upload.storage_path);
+            await removeFileIfInsideStorage(storagePath("temp", `${fileId}.tmp`));
+            await fs.promises.rm(storagePath("chunks", fileId), { recursive: true, force: true });
+        }
 
         await fileRetrievalRepo.commitTransaction(client);
         return { deleted: true, id: fileId };

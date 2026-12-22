@@ -1,7 +1,7 @@
 import { Queue } from "bullmq";
 
 import { createProducerConnectionOptions } from "../config/bullmq.js";
-import { VERIFY_CHUNKS_JOB } from "../constants/chunkVerificationJobs.js";
+import { VERIFY_CHUNKS_JOB, VERIFY_S3_UPLOADS_JOB } from "../constants/chunkVerificationJobs.js";
 
 export const CHUNK_VERIFICATION_JOB_OPTIONS = {
     removeOnComplete: true,
@@ -97,6 +97,53 @@ export const enqueueChunkVerification = async (
             uploadId,
             chunkNumber,
             attemptId,
+            error: error.message,
+        });
+        return { enqueued: false, reason: "enqueue_failed", error };
+    }
+};
+
+export const enqueueS3Verification = async (
+    { uploadId = null } = {},
+    queue = chunkVerificationQueue,
+) => {
+    const client = getRedisClient(queue);
+
+    if (client && client.status !== "ready") {
+        if (client.status === "reconnecting" || client.status === "close" || client.status === "end") {
+            console.warn("[queue:s3-verification] Skipping enqueue; Redis unavailable", {
+                uploadId,
+                clientStatus: client.status,
+            });
+            return { enqueued: false, reason: "redis_unavailable" };
+        }
+
+        let timer;
+        try {
+            await Promise.race([
+                queue.waitUntilReady(),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error("Redis initial connect timed out")), 500);
+                    timer.unref?.();
+                }),
+            ]);
+        } catch (error) {
+            console.warn("[queue:s3-verification] Skipping enqueue; Redis not ready", {
+                uploadId,
+                error: error.message,
+            });
+            return { enqueued: false, reason: "redis_unavailable" };
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    try {
+        const job = await queue.add(VERIFY_S3_UPLOADS_JOB, { uploadId });
+        return { enqueued: true, jobId: job?.id ?? null };
+    } catch (error) {
+        console.error("[queue:s3-verification] Failed to enqueue S3 verification:", {
+            uploadId,
             error: error.message,
         });
         return { enqueued: false, reason: "enqueue_failed", error };

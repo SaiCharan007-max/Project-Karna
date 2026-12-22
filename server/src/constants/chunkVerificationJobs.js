@@ -7,6 +7,7 @@ const readNonNegativeInt = (envName, fallback) => {
 
 // Job names on the "chunk-verification" queue.
 export const VERIFY_CHUNKS_JOB = "verify-chunks";
+export const VERIFY_S3_UPLOADS_JOB = "verify-s3-uploads";
 export const RECOVER_UPLOADS_JOB = "recover-uploads";
 export const CLEANUP_TEMP_FILES_JOB = "cleanup-temp-files";
 

@@ -213,6 +213,17 @@ function sendAuthenticatedXhr({ method, path, headers, body, onUploadProgress, s
 }
 
 /**
+ * Fetch active upload storage configuration: GET /files/uploads/config
+ */
+export function getUploadConfig({ signal } = {}) {
+  return apiJson("/files/uploads/config", {
+    method: "GET",
+    signal,
+    fallbackError: "Failed to load upload configuration",
+  });
+}
+
+/**
  * Normal multipart/form-data upload endpoint: POST /files/upload
  * Preserves the existing Busboy streaming upload behaviour.
  */
@@ -287,6 +298,169 @@ export function uploadChunkBinary({ uploadId, chunkNumber, chunkBlob, chunkHash,
 }
 
 /**
+ * Request short-lived S3 presigned URLs for missing parts:
+ * POST /files/uploads/:fileId/part-urls
+ */
+export function requestS3PartUrls(uploadId, partNumbers, { signal } = {}) {
+  return apiJson(`/files/uploads/${encodeURIComponent(uploadId)}/part-urls`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ partNumbers }),
+    signal,
+    fallbackError: "Failed to generate S3 part upload URLs",
+  });
+}
+
+/**
+ * Inspect authoritative S3 part list: GET /files/uploads/:fileId/parts
+ */
+export function getS3UploadParts(uploadId, { signal } = {}) {
+  return apiJson(`/files/uploads/${encodeURIComponent(uploadId)}/parts`, {
+    method: "GET",
+    signal,
+    fallbackError: "Failed to fetch uploaded S3 parts",
+  });
+}
+
+/**
+ * Abort an S3 multipart upload: POST /files/uploads/:fileId/abort
+ */
+export function abortS3Upload(uploadId, { signal } = {}) {
+  return apiJson(`/files/uploads/${encodeURIComponent(uploadId)}/abort`, {
+    method: "POST",
+    signal,
+    fallbackError: "Failed to abort S3 upload",
+  });
+}
+
+const extractS3XmlTag = (xml, tag) => {
+  if (typeof xml !== "string" || !xml) return "";
+  const match = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, "i").exec(xml);
+  return match ? match[1].trim() : "";
+};
+
+/**
+ * Classifies S3 HTTP error responses on presigned PUT uploads.
+ * Only recognized presigned-URL expiration responses set `isExpiredUrl: true`;
+ * authorization/signature errors (AccessDenied, SignatureDoesNotMatch, InvalidAccessKeyId)
+ * are surfaced directly without triggering URL refresh loops.
+ */
+export function classifyS3PutError(status, responseText = "", partNumber = null) {
+  const code = extractS3XmlTag(responseText, "Code");
+  const message = extractS3XmlTag(responseText, "Message");
+  const partLabel = partNumber !== null ? `part ${partNumber}` : "part";
+
+  const isExpiredUrl =
+    status === 403 &&
+    (code === "ExpiredToken" ||
+      code === "RequestExpired" ||
+      (code === "AccessDenied" && /request has expired/i.test(message)));
+
+  if (isExpiredUrl) {
+    return {
+      isExpiredUrl: true,
+      errorCode: code,
+      errorMessage: `Presigned URL expired for ${partLabel}`,
+    };
+  }
+
+  if (status === 403) {
+    const detail = code
+      ? `${code}${message ? `: ${message}` : ""}`
+      : "Authorization or signature error";
+    return {
+      isExpiredUrl: false,
+      errorCode: code || null,
+      errorMessage: `S3 rejected ${partLabel} (${detail})`,
+    };
+  }
+
+  return {
+    isExpiredUrl: false,
+    errorCode: code || null,
+    errorMessage: `S3 rejected ${partLabel} (HTTP ${status})`,
+  };
+}
+
+/**
+ * Upload one raw binary Blob slice directly to an S3 presigned URL via HTTP PUT.
+ * Never attaches KARNA/Supabase Authorization headers.
+ */
+export function uploadPartToPresignedUrl({
+  url,
+  partBlob,
+  partNumber,
+  onStreamProgress,
+  signal,
+}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Part upload aborted", "AbortError"));
+      return;
+    }
+
+    const request = new XMLHttpRequest();
+    request.open("PUT", url);
+
+    const onAbort = () => request.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        onStreamProgress?.(event.loaded, event.total);
+      }
+    };
+
+    request.onabort = () => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(new DOMException("Part upload aborted", "AbortError"));
+    };
+
+    request.onerror = () => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(new ApiError(`Network error uploading part ${partNumber}`, 0));
+    };
+
+    request.onload = () => {
+      signal?.removeEventListener("abort", onAbort);
+      if (request.status >= 200 && request.status < 300) {
+        const eTag =
+          request.getResponseHeader("ETag") ||
+          request.getResponseHeader("etag") ||
+          null;
+        resolve({ partNumber, eTag });
+        return;
+      }
+
+      const body = request.responseText || "";
+      const classified = classifyS3PutError(request.status, body, partNumber);
+
+      reject(
+        new ApiError(classified.errorMessage, request.status, {
+          isExpiredUrl: classified.isExpiredUrl,
+          errorCode: classified.errorCode,
+          rawBody: body,
+        }),
+      );
+    };
+
+    request.send(partBlob);
+  });
+}
+
+/**
+ * Request a short-lived S3 presigned download URL: GET /files/:id/download-url
+ */
+export function getFileDownloadUrl(fileId, { inline = false, signal } = {}) {
+  const path = `/files/${encodeURIComponent(fileId)}/download-url${inline ? "?inline=1" : ""}`;
+  return apiJson(path, {
+    method: "GET",
+    signal,
+    fallbackError: "Unable to obtain download URL",
+  });
+}
+
+/**
  * Query server-side upload status: GET /files/uploads/:fileId/status
  */
 export function getUploadStatus(uploadId, { signal } = {}) {
@@ -313,9 +487,32 @@ export function getFileContentUrl(fileId, { inline = false } = {}) {
 }
 
 /**
- * Download or preview completed file with Authorization header: GET /files/:id
+ * Download or preview completed file:
+ * - For S3 files: fetches a short-lived presigned URL from KARNA and fetches directly from S3 (no Auth header).
+ * - For local files: fetches from GET /files/:id with Authorization header.
  */
-export async function fetchFileForDownload(fileId, { inline = false, signal } = {}) {
+export async function fetchFileForDownload(
+  fileId,
+  { inline = false, storageProvider = null, signal } = {},
+) {
+  if (storageProvider === "s3") {
+    const { url } = await getFileDownloadUrl(fileId, { inline, signal });
+    let s3Response;
+    try {
+      s3Response = await fetch(url, { method: "GET", signal });
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      throw new ApiError("Unable to reach storage server. Check your connection and try again.", 0);
+    }
+    if (!s3Response.ok) {
+      throw new ApiError(
+        formatHttpErrorMessage(s3Response.status, {}, "Unable to retrieve file from S3"),
+        s3Response.status,
+      );
+    }
+    return s3Response;
+  }
+
   const path = `/files/${encodeURIComponent(fileId)}${inline ? "?inline=1" : ""}`;
   const response = await apiFetch(path, {
     method: "GET",
@@ -334,8 +531,11 @@ export async function fetchFileForDownload(fileId, { inline = false, signal } = 
   return response;
 }
 
-export async function fetchFileBlobUrl(fileId, { inline = true, signal } = {}) {
-  const response = await fetchFileForDownload(fileId, { inline, signal });
+export async function fetchFileBlobUrl(
+  fileId,
+  { inline = true, storageProvider = null, signal } = {},
+) {
+  const response = await fetchFileForDownload(fileId, { inline, storageProvider, signal });
   const blob = await response.blob();
   return URL.createObjectURL(blob);
 }
