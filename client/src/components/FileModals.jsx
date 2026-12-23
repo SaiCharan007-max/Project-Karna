@@ -329,32 +329,6 @@ export function FileDetailsDrawer({ file, onClose, onDownload, onRename, onDelet
             <dt>Modified</dt>
             <dd>{formatDate(info.updatedAt)}</dd>
           </div>
-          {(info.totalChunks !== null || info.totalParts !== null) && (
-            <div>
-              <dt>{info.storageProvider === "s3" ? "S3 Parts" : "Chunks"}</dt>
-              <dd className="tabular-num">
-                {info.storageProvider === "s3"
-                  ? `${info.totalParts || 0} parts (${formatBytes(info.chunkSize || 0)}/part)`
-                  : `${info.verifiedChunks ?? 0} / ${info.totalChunks} verified (${formatBytes(info.chunkSize || 0)})`}
-              </dd>
-            </div>
-          )}
-          {info.hash && (
-            <div>
-              <dt>SHA-256 Digest</dt>
-              <dd className="mono-copy">
-                <code>{info.hash}</code>
-                <button
-                  type="button"
-                  className="copy-mini"
-                  onClick={() => copyValue("hash", info.hash)}
-                >
-                  <Icon name={copiedField === "hash" ? "check" : "copy"} size={12} />
-                  <span>{copiedField === "hash" ? "Copied" : "Copy"}</span>
-                </button>
-              </dd>
-            </div>
-          )}
         </dl>
 
         <div className="drawer-actions">

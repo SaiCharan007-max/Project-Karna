@@ -132,7 +132,7 @@ export function Sidebar({
             </div>
             <p className="storage-meta">
               <span>
-                {completedFiles} {completedFiles === 1 ? "verified file" : "verified files"}
+                {completedFiles} {completedFiles === 1 ? "file" : "files"}
               </span>
               {storageUsage?.failedUploads > 0 && (
                 <span className="storage-warning"> · {storageUsage.failedUploads} failed</span>

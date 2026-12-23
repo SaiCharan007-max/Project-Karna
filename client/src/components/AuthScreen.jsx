@@ -7,7 +7,7 @@ import { ThemeToggle } from "./ThemeToggle.jsx";
 const MODE_COPY = {
   login: {
     title: "Sign in to Karna",
-    subtitle: "Access your vault, resumable transfers, and verified files.",
+    subtitle: "Access your files and uploads.",
     submitLabel: "Sign in",
   },
   signup: {
@@ -333,10 +333,6 @@ export function AuthScreen() {
           )}
         </div>
 
-        <div className="auth-trust-bar">
-          <Icon name="shield" size={13} />
-          <span>64 MiB Multipart · Whole-File SHA-256 Verified</span>
-        </div>
       </div>
     </div>
   );

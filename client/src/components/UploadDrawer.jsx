@@ -160,9 +160,6 @@ export function UploadDrawer({
                   </div>
                 )}
 
-                {item.detail && item.phase !== "error" && (
-                  <p className="transfer-detail">{item.detail}</p>
-                )}
                 {item.error && (
                   <p className="transfer-error" role="alert">
                     {item.error}

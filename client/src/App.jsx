@@ -27,7 +27,7 @@ import { useUploadTransfers } from "./hooks/useUploadTransfers.js";
 const PAGE_TITLES = {
   overview: { title: "Overview", subtitle: "Storage summary and recent activity" },
   files: { title: "My Files", subtitle: "Browse, preview, rename, and download stored files" },
-  uploads: { title: "Uploads", subtitle: "Manage resumable and multipart file transfers" },
+  uploads: { title: "Uploads", subtitle: "Manage your file transfers" },
   settings: { title: "Settings", subtitle: "Account profile, password security, and session" },
 };
 
@@ -372,7 +372,7 @@ function Workspace() {
         <div className="drop-overlay" aria-hidden="true">
           <div className="drop-overlay-card">
             <strong>Drop files to upload to Karna</strong>
-            <span>Resumable 64 MiB chunked upload with SHA-256 verification</span>
+            <span>Release to add your files</span>
           </div>
         </div>
       )}

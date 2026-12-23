@@ -38,28 +38,24 @@ export function UploadsPage({
         <header className="surface-card-header">
           <div>
             <h3>Upload Files</h3>
-            <span>
-              {storageProvider === "s3"
-                ? "Direct-to-S3 64 MiB multipart upload with SHA-256 verification"
-                : "Choose resumable 64 MiB chunked transfer or single-request multipart upload"}
-            </span>
+            <span>Choose how you want to upload your files.</span>
           </div>
 
           {storageProvider !== "s3" && (
-            <div className="mode-toggle" role="group" aria-label="Upload protocol">
+            <div className="mode-toggle" role="group" aria-label="Upload mode">
             <button
               type="button"
               className={uploadMode === "auto" ? "is-active" : ""}
               onClick={() => onUploadModeChange("auto")}
             >
-              Resumable (64 MiB chunks)
+              Resumable upload
             </button>
             <button
               type="button"
               className={uploadMode === "standard" ? "is-active" : ""}
               onClick={() => onUploadModeChange("standard")}
             >
-              Normal Multipart (&lt; 64 MiB)
+              Standard upload
             </button>
           </div>
           )}
@@ -99,13 +95,7 @@ export function UploadsPage({
             </div>
           </div>
           <h4>Drop files here to upload</h4>
-          <p>
-            {storageProvider === "s3"
-              ? "Computes SHA-256 incrementally, splits into 64 MiB parts, uploads concurrently via presigned S3 URLs, and verifies whole-file integrity on the server."
-              : uploadMode === "standard"
-                ? "Streams via Busboy multipart upload with SHA-256 integrity validation (files >= 64 MiB automatically use resumable chunks)."
-                : "Computes SHA-256, splits into 64 MiB binary chunks, persists resume state in localStorage, and verifies via BullMQ workers."}
-          </p>
+          <p>Drag and drop files here, or select them from your device.</p>
           <button
             type="button"
             className="btn-primary"
@@ -234,7 +224,7 @@ export function UploadsPage({
 
                   <div className="queue-card-footer">
                     <span className={item.error ? "text-danger" : ""}>
-                      {item.error || item.detail}
+                      {item.error || PHASE_LABEL[item.phase] || item.phase}
                     </span>
                     <span className="tabular-num">{verifiedPct}%</span>
                   </div>
@@ -249,8 +239,8 @@ export function UploadsPage({
         <section className="surface-card">
           <header className="surface-card-header">
             <div>
-              <h3>Server Upload Sessions</h3>
-              <span>Incomplete or failed upload sessions recorded in PostgreSQL</span>
+              <h3>Incomplete Uploads</h3>
+              <span>Uploads that need attention.</span>
             </div>
           </header>
 
@@ -262,13 +252,7 @@ export function UploadsPage({
                   <div className="compact-row-text">
                     <strong title={file.name}>{file.name}</strong>
                     <span>
-                      {formatBytes(file.size)}
-                      {file.totalChunks
-                        ? ` · ${file.verifiedChunks || 0}/${file.totalChunks} chunks`
-                        : file.totalParts
-                          ? ` · ${file.totalParts} parts`
-                          : ""}{" "}
-                      · {formatDate(file.createdAt)}
+                      {formatBytes(file.size)} · {formatDate(file.createdAt)}
                     </span>
                   </div>
                   <div className="row-actions-inline">

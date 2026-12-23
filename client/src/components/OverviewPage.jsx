@@ -28,14 +28,9 @@ export function OverviewPage({
     <div className="page-stack">
       <section className="welcome-card">
         <div className="welcome-copy">
-          <div className="welcome-badge">
-            <Icon name="shield" size={12} />
-            <span>Encrypted · SHA-256 Verified</span>
-          </div>
           <h2>Welcome back, {displayName}</h2>
           <p>
-            Signed in as <strong>{userEmail}</strong>. Stream large files in 64 MiB verified parts
-            with resilient pause, resume, and server-side SHA-256 integrity checks.
+            Signed in as <strong>{userEmail}</strong>. Upload, organize, and access your files in one place.
           </p>
         </div>
         <div className="welcome-actions">
@@ -70,7 +65,7 @@ export function OverviewPage({
           <strong className="stat-value tabular-num">
             {formatBytes(storageUsage?.usedBytes || 0)}
           </strong>
-          <span className="stat-meta">Across verified stored objects</span>
+          <span className="stat-meta">Across all stored files</span>
         </article>
 
         <article className="stat-card">
@@ -81,7 +76,7 @@ export function OverviewPage({
             </span>
           </div>
           <strong className="stat-value tabular-num">{storageUsage?.completedFiles || 0}</strong>
-          <span className="stat-meta">Completed &amp; SHA-256 verified</span>
+          <span className="stat-meta">Ready to view or download</span>
         </article>
 
         <article className="stat-card">
@@ -135,7 +130,7 @@ export function OverviewPage({
             </div>
           ) : completedFiles.length === 0 ? (
             <div className="card-empty">
-              <p>No completed files yet. Upload a file to verify and store it.</p>
+              <p>No files yet. Upload a file to get started.</p>
               <button type="button" className="btn-secondary" onClick={onTriggerUpload}>
                 Upload file
               </button>
@@ -199,7 +194,7 @@ export function OverviewPage({
                   <div className="compact-row-text">
                     <strong title={item.fileName}>{item.fileName}</strong>
                     <span>
-                      {formatBytes(item.fileSize)} · {item.detail || item.phase}
+                      {formatBytes(item.fileSize)} · {item.phase}
                     </span>
                   </div>
                   <span className="activity-pct tabular-num">

@@ -57,11 +57,11 @@ export const STATUS_META = {
 
 export const PHASE_LABEL = {
   queued: "Queued",
-  hashing: "Hashing",
-  initializing: "Initializing",
+  hashing: "Preparing",
+  initializing: "Starting",
   uploading: "Uploading",
-  verifying: "Verifying chunks",
-  assembling: "Assembling",
+  verifying: "Processing",
+  assembling: "Finalizing",
   paused: "Paused",
   complete: "Completed",
   error: "Failed",
@@ -87,4 +87,4 @@ export const BUSY_TRANSFER_PHASES = new Set([
 export const isActiveTransferPhase = (phase) => ACTIVE_TRANSFER_PHASES.has(phase);
 export const isBusyTransferPhase = (phase) => BUSY_TRANSFER_PHASES.has(phase);
 export const formatTransferUnitLabel = (item) =>
-  item?.storageProvider === "s3" ? "parts uploaded" : "chunks verified";
+  "uploaded";

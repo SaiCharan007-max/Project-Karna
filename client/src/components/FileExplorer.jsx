@@ -165,18 +165,11 @@ function FileActionsMenu({ file, onOpenFile, onDownloadFile, onInspectFile, onRe
 
 function StatusPill({ file }) {
   const meta = STATUS_META[file.status] || { label: file.status, tone: "neutral" };
-  const chunkInfo =
-    file.totalChunks && file.status !== "completed" && file.verifiedChunks !== null
-      ? ` ${file.verifiedChunks}/${file.totalChunks}`
-      : file.totalParts && file.status !== "completed"
-        ? ` ${file.totalParts} parts`
-        : "";
   return (
     <span className={`status-pill tone-${meta.tone}`}>
       <span className="status-dot" aria-hidden="true" />
       <span>
         {meta.label}
-        {chunkInfo}
       </span>
     </span>
   );
@@ -375,7 +368,7 @@ export function FileExplorer({
           <p>
             {search
               ? `No files matched “${search}”. Try adjusting your search term.`
-              : "Drop files anywhere on this canvas or choose a file to store securely with 64 MiB verified chunks."}
+              : "Drop files anywhere here or choose files to upload."}
           </p>
           {search ? (
             <button type="button" className="btn-secondary" onClick={() => onSearchChange("")}>
