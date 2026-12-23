@@ -1,15 +1,7 @@
 import fs from "node:fs";
 import * as fileRetrievalService from "../service/fileRetrieval.service.js";
 import asyncHandler from "../utils/asyncHandler.js";
-
-const buildContentDisposition = (dispositionType, filename) => {
-    const safeFallback = filename.replace(/["\\\r\n]/g, "_");
-    const encoded = encodeURIComponent(filename).replace(
-        /['()*]/g,
-        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
-    );
-    return `${dispositionType}; filename="${safeFallback}"; filename*=UTF-8''${encoded}`;
-};
+import { buildContentDisposition } from "../utils/validation.js";
 
 export const listFiles = asyncHandler(async (req, res) => {
     const result = await fileRetrievalService.listFiles(req.query, req.user.id);

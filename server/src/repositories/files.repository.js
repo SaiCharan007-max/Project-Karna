@@ -1,30 +1,10 @@
 import pool from "../config/db.js";
 
-export const beginTransaction = async () => {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    return client;
-  } catch (error) {
-    client.release(error);
-    throw error;
-  }
-};
-
-export const commitTransaction = async (client) => {
-  await client.query("COMMIT");
-  client.release();
-};
-
-export const rollbackTransaction = async (client) => {
-  try {
-    await client.query("ROLLBACK");
-    client.release();
-  } catch (error) {
-    console.error("Failed to roll back transaction:", error);
-    client.release(error);
-  }
-};
+export {
+  beginTransaction,
+  commitTransaction,
+  rollbackTransaction,
+} from "../config/db.js";
 
 export const lockUpload = async (client, fileId) => {
   const result = await client.query(

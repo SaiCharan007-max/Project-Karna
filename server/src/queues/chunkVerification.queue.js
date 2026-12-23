@@ -46,106 +46,66 @@ export const isQueueRedisReady = (queue = chunkVerificationQueue) => {
 };
 
 // Best-effort job enqueue: if Redis is down, log and return without blocking
-// the HTTP response. The chunk is already durable in PostgreSQL and will be
-// verified by the periodic scheduler or on Redis reconnect.
-export const enqueueChunkVerification = async (
+// the HTTP response. Durable state in PostgreSQL will be recovered by the
+// periodic scheduler or on Redis reconnect.
+const enqueueBestEffort = async (queue, jobName, jobData, logTag, logMeta) => {
+    const client = getRedisClient(queue);
+
+    if (client && client.status !== "ready") {
+        if (client.status === "reconnecting" || client.status === "close" || client.status === "end") {
+            console.warn(`[${logTag}] Skipping enqueue; Redis unavailable`, {
+                ...logMeta,
+                clientStatus: client.status,
+            });
+            return { enqueued: false, reason: "redis_unavailable" };
+        }
+
+        let timer;
+        try {
+            await Promise.race([
+                queue.waitUntilReady(),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error("Redis initial connect timed out")), 500);
+                    timer.unref?.();
+                }),
+            ]);
+        } catch (error) {
+            console.warn(`[${logTag}] Skipping enqueue; Redis not ready`, {
+                ...logMeta,
+                error: error.message,
+            });
+            return { enqueued: false, reason: "redis_unavailable" };
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    try {
+        const job = await queue.add(jobName, jobData);
+        return { enqueued: true, jobId: job?.id ?? null };
+    } catch (error) {
+        console.error(`[${logTag}] Failed to enqueue job:`, {
+            ...logMeta,
+            error: error.message,
+        });
+        return { enqueued: false, reason: "enqueue_failed", error };
+    }
+};
+
+export const enqueueChunkVerification = (
     { uploadId = null, chunkNumber = null, attemptId = null } = {},
     queue = chunkVerificationQueue,
-) => {
-    const client = getRedisClient(queue);
+) =>
+    enqueueBestEffort(queue, VERIFY_CHUNKS_JOB, {}, "queue:chunk-verification", {
+        uploadId,
+        chunkNumber,
+        attemptId,
+    });
 
-    // If the queue just booted against a healthy Redis, wait briefly for its
-    // initial handshake; if it is already reconnecting or closed, skip at once.
-    if (client && client.status !== "ready") {
-        if (client.status === "reconnecting" || client.status === "close" || client.status === "end") {
-            console.warn("[queue:chunk-verification] Skipping enqueue; Redis unavailable", {
-                uploadId,
-                chunkNumber,
-                attemptId,
-                clientStatus: client.status,
-            });
-            return { enqueued: false, reason: "redis_unavailable" };
-        }
-
-        let timer;
-        try {
-            await Promise.race([
-                queue.waitUntilReady(),
-                new Promise((_, reject) => {
-                    timer = setTimeout(() => reject(new Error("Redis initial connect timed out")), 500);
-                    timer.unref?.();
-                }),
-            ]);
-        } catch (error) {
-            console.warn("[queue:chunk-verification] Skipping enqueue; Redis not ready", {
-                uploadId,
-                chunkNumber,
-                attemptId,
-                error: error.message,
-            });
-            return { enqueued: false, reason: "redis_unavailable" };
-        } finally {
-            clearTimeout(timer);
-        }
-    }
-
-    try {
-        const job = await queue.add(VERIFY_CHUNKS_JOB, {});
-        return { enqueued: true, jobId: job?.id ?? null };
-    } catch (error) {
-        console.error("[queue:chunk-verification] Failed to enqueue chunk verification:", {
-            uploadId,
-            chunkNumber,
-            attemptId,
-            error: error.message,
-        });
-        return { enqueued: false, reason: "enqueue_failed", error };
-    }
-};
-
-export const enqueueS3Verification = async (
+export const enqueueS3Verification = (
     { uploadId = null } = {},
     queue = chunkVerificationQueue,
-) => {
-    const client = getRedisClient(queue);
-
-    if (client && client.status !== "ready") {
-        if (client.status === "reconnecting" || client.status === "close" || client.status === "end") {
-            console.warn("[queue:s3-verification] Skipping enqueue; Redis unavailable", {
-                uploadId,
-                clientStatus: client.status,
-            });
-            return { enqueued: false, reason: "redis_unavailable" };
-        }
-
-        let timer;
-        try {
-            await Promise.race([
-                queue.waitUntilReady(),
-                new Promise((_, reject) => {
-                    timer = setTimeout(() => reject(new Error("Redis initial connect timed out")), 500);
-                    timer.unref?.();
-                }),
-            ]);
-        } catch (error) {
-            console.warn("[queue:s3-verification] Skipping enqueue; Redis not ready", {
-                uploadId,
-                error: error.message,
-            });
-            return { enqueued: false, reason: "redis_unavailable" };
-        } finally {
-            clearTimeout(timer);
-        }
-    }
-
-    try {
-        const job = await queue.add(VERIFY_S3_UPLOADS_JOB, { uploadId });
-        return { enqueued: true, jobId: job?.id ?? null };
-    } catch (error) {
-        console.error("[queue:s3-verification] Failed to enqueue S3 verification:", {
-            uploadId,
-            error: error.message,
-        });
-        return { enqueued: false, reason: "enqueue_failed", error };
-    }
-};
+) =>
+    enqueueBestEffort(queue, VERIFY_S3_UPLOADS_JOB, { uploadId }, "queue:s3-verification", {
+        uploadId,
+    });

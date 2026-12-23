@@ -14,40 +14,6 @@ import pg from "pg";
 const serverRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 export const schemaFile = path.join(serverRoot, "src", "database", "schema.sql");
-export const migration001File = path.join(
-    serverRoot,
-    "src",
-    "database",
-    "migrations",
-    "001_chunk_upload_integrity.sql",
-);
-export const migration002File = path.join(
-    serverRoot,
-    "src",
-    "database",
-    "migrations",
-    "002_chunk_verification_attempts.sql",
-);
-export const migration003File = path.join(
-    serverRoot,
-    "src",
-    "database",
-    "migrations",
-    "003_upload_owner_id.sql",
-);
-export const migration004File = path.join(
-    serverRoot,
-    "src",
-    "database",
-    "migrations",
-    "004_s3_multipart_uploads.sql",
-);
-export const preMigrationSchemaFile = path.join(
-    serverRoot,
-    "tests",
-    "fixtures",
-    "schema.before-001.sql",
-);
 
 export const connectionConfig = (searchPath) => ({
     user: process.env.DB_USER,

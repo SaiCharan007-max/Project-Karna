@@ -1,28 +1,9 @@
-import fs from "fs";
-import fsp from "fs/promises";
-import path from "path";
-import crypto from "crypto";
+import fsp from "node:fs/promises";
+import path from "node:path";
 
 import * as filesRecoveryRepo from "../repositories/fileUploadRecovery.repository.js";
 import * as filesRepo from "../repositories/files.repository.js";
-
-const getTempFilePath = (id) => {
-  return path.join(process.cwd(), "storage", "temp", `${id}.tmp`);
-};
-
-const getFinalFilePath = (id, extension) => {
-  return path.join(process.cwd(), "storage", "finished", `${id}${extension || ""}`);
-};
-
-const calculateFileHash = async (filePath) => {
-  const hash = crypto.createHash("sha256");
-
-  for await (const chunk of fs.createReadStream(filePath)) {
-    hash.update(chunk);
-  }
-
-  return hash.digest("hex");
-};
+import { statIfExists, storagePath, verifyFile } from "../utils/storage.utils.js";
 
 const unlinkIfExists = async (filePath) => {
   try {
@@ -32,22 +13,6 @@ const unlinkIfExists = async (filePath) => {
       throw error;
     }
   }
-};
-
-export const verifyFile = async (filePath, expectedSize, expectedHash) => {
-  const stats = await fsp.stat(filePath);
-  const calculatedHash = await calculateFileHash(filePath);
-
-  const expectedSizeNumber = Number(expectedSize);
-
-  const isValid =
-    calculatedHash === expectedHash && stats.size === expectedSizeNumber;
-
-  return {
-    isValid,
-    size: stats.size,
-    hash: calculatedHash,
-  };
 };
 
 export const reconcileUploadsPending = async ({ staleSeconds = 60 } = {}) => {
@@ -81,43 +46,21 @@ export const reconcileUploadsPending = async ({ staleSeconds = 60 } = {}) => {
       summary.checked += 1;
 
       const { id, expected_size, expected_hash, storage_path, extension } = upload;
-      const tempPath = getTempFilePath(id);
-      const finalPath = getFinalFilePath(id, extension);
+      const tempPath = storagePath("temp", `${id}.tmp`);
+      const finalPath = storagePath("finished", `${id}${extension || ""}`);
 
       let filePath = null;
       let isTempFile = false;
 
-      if (storage_path) {
-        try {
-          await fsp.stat(storage_path);
-          filePath = storage_path;
-        } catch (error) {
-          if (error.code !== "ENOENT") {
-            throw error;
-          }
-        }
-      }
-
-      if (!filePath) {
-        try {
-          await fsp.stat(finalPath);
-          filePath = finalPath;
-        } catch (error) {
-          if (error.code !== "ENOENT") {
-            throw error;
-          }
-        }
-      }
-
-      if (!filePath) {
-        try {
-          await fsp.stat(tempPath);
-          filePath = tempPath;
-          isTempFile = true;
-        } catch (error) {
-          if (error.code !== "ENOENT") {
-            throw error;
-          }
+      for (const [candidatePath, isTemp] of [
+        [storage_path, false],
+        [finalPath, false],
+        [tempPath, true],
+      ]) {
+        if (candidatePath && (await statIfExists(candidatePath))) {
+          filePath = candidatePath;
+          isTempFile = isTemp;
+          break;
         }
       }
 
@@ -191,25 +134,18 @@ export const reconcileUploadsCompleted = async ({ staleSeconds = 60 } = {}) => {
         continue;
       }
 
-      try {
-        const { isValid } = await verifyFile(
-          storage_path,
-          expected_size ?? total_size,
-          expected_hash ?? actual_hash,
-        );
+      const { exists, isValid } = await verifyFile(
+        storage_path,
+        expected_size ?? total_size,
+        expected_hash ?? actual_hash,
+      );
 
-        if (!isValid) {
+      if (!exists || !isValid) {
+        if (exists) {
           await unlinkIfExists(storage_path);
-          await filesRepo.updateStatus(id, "storage_missing", client);
-          summary.markedMissing += 1;
         }
-      } catch (error) {
-        if (error.code === "ENOENT") {
-          await filesRepo.updateStatus(id, "storage_missing", client);
-          summary.markedMissing += 1;
-        } else {
-          throw error;
-        }
+        await filesRepo.updateStatus(id, "storage_missing", client);
+        summary.markedMissing += 1;
       }
 
       await filesRecoveryRepo.commitTransaction(client);

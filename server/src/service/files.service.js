@@ -7,10 +7,7 @@ import crypto from "crypto";
 
 import * as filesRepo from "../repositories/files.repository.js";
 import AppError from "../utils/AppError.js";
-
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SHA256_PATTERN = /^[a-f0-9]{64}$/i;
+import { isValidSha256, isValidUuid } from "../utils/validation.js";
 
 // Normal upload recovery treats >60s without activity as stale. Renew every 20s.
 export const NORMAL_UPLOAD_HEARTBEAT_INTERVAL_MS = 20 * 1000;
@@ -73,7 +70,7 @@ export const uploadFile = async (
 
         const extension = path.extname(fileName).toLowerCase().slice(0, 20);
 
-        if (typeof idempotencyKey !== "string" || !UUID_PATTERN.test(idempotencyKey)) {
+        if (!isValidUuid(idempotencyKey)) {
           fileStream.resume();
           throw new AppError("A valid UUID Idempotency-Key header is required", 400);
         }
@@ -88,7 +85,7 @@ export const uploadFile = async (
           throw new AppError("Invalid expectedSize", 400);
         }
 
-        if (!SHA256_PATTERN.test(expectedHash)) {
+        if (!isValidSha256(expectedHash)) {
           fileStream.resume();
           throw new AppError("expectedHash must be a SHA-256 hex string", 400);
         }

@@ -8,9 +8,7 @@ import * as chunkRepository from "../repositories/chunks.repository.js";
 import { enqueueChunkVerification } from "../queues/chunkVerification.queue.js";
 import AppError from "../utils/AppError.js";
 import CHUNK_SIZE from "../constants/chunkSize.js";
-
-const UUID_PATTERN =
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { assertValidUuid, isValidSha256, isValidUuid } from "../utils/validation.js";
 
 // Leases in chunks.repository.js last 2 minutes; renew every 30s and allow up
 // to 2 transient DB errors before aborting (well before 120s expiry).
@@ -25,7 +23,7 @@ export const initializeUpload = async (idempotencyKey, metadata, ownerId = null)
         expectedHash,
     } = metadata ?? {};
 
-    if (typeof idempotencyKey !== "string" || !UUID_PATTERN.test(idempotencyKey)) {
+    if (!isValidUuid(idempotencyKey)) {
         throw new AppError("A valid UUID Idempotency-Key header is required", 400);
     }
 
@@ -41,7 +39,7 @@ export const initializeUpload = async (idempotencyKey, metadata, ownerId = null)
         throw new AppError("expectedSize must be a positive integer", 400);
     }
 
-    if (typeof expectedHash !== "string" || !/^[a-f0-9]{64}$/i.test(expectedHash)) {
+    if (!isValidSha256(expectedHash)) {
         throw new AppError("expectedHash must be a SHA-256 hex string", 400);
     }
 
@@ -104,9 +102,7 @@ export const initializeUpload = async (idempotencyKey, metadata, ownerId = null)
 };
 
 export const uploadChunk = async (req, fileId, chunkId, ownerId = null) => {
-    if (!UUID_PATTERN.test(fileId)) {
-        throw new AppError("Invalid upload ID", 400);
-    }
+    assertValidUuid(fileId, "upload ID");
 
     const chunkNumber = Number(chunkId);
 
@@ -116,10 +112,7 @@ export const uploadChunk = async (req, fileId, chunkId, ownerId = null) => {
 
     const expectedChunkHash = req.headers["x-chunk-hash"];
 
-    if (
-        typeof expectedChunkHash !== "string" ||
-        !/^[a-f0-9]{64}$/i.test(expectedChunkHash)
-    ) {
+    if (!isValidSha256(expectedChunkHash)) {
         throw new AppError("A valid SHA-256 chunk hash is required", 400);
     }
 
@@ -320,9 +313,7 @@ export const uploadChunk = async (req, fileId, chunkId, ownerId = null) => {
 };
 
 export const getUploadStatus = async (fileId, ownerId = null) => {
-    if (!UUID_PATTERN.test(fileId)) {
-        throw new AppError("Invalid upload ID", 400);
-    }
+    assertValidUuid(fileId, "upload ID");
 
     const upload = await chunkRepository.getFileInfo(fileId);
 
@@ -379,9 +370,7 @@ export const getUploadStatus = async (fileId, ownerId = null) => {
 };
 
 export const completeUpload = async (fileId, options = {}) => {
-    if (!UUID_PATTERN.test(fileId)) {
-        throw new AppError("Invalid upload ID", 400);
-    }
+    assertValidUuid(fileId, "upload ID");
 
     const { ownerId = null } = options;
 

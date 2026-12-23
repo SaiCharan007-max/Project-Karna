@@ -144,7 +144,7 @@ Key fencing & idempotency rules in `chunkVerification.service.js`:
 
 - **Middleware**: `requireAuth` checks `Authorization: Bearer <jwt>`, validates the token via Supabase Auth (`getUser(token)`), validates the returned UUID, and binds `req.user = { id, email }`. Spoofed `ownerId` / `userId` values in bodies or query parameters are ignored.
 - **Database schema (`uploads.owner_id`)**:
-  - Added idempotently by `003_upload_owner_id.sql` along with `uploads_owner_id_created_at_idx (owner_id, created_at DESC)`.
+  - Defined in `server/src/database/schema.sql` along with `uploads_owner_id_created_at_idx (owner_id, created_at DESC)`.
   - `owner_id` is nullable so pre-authentication legacy records are neither destroyed nor arbitrarily reassigned; authenticated user queries always filter by `owner_id = $userId`, returning `404` when an authenticated user requests an unowned row or another user's ID.
   - Because `idempotency_key` is globally `UNIQUE`, if User B replays an `Idempotency-Key` belonging to User A, `initializeUpload` / `uploadFile` detects `existingUpload.owner_id !== ownerId` and rejects with HTTP `409` without exposing User A's upload ID or metadata.
 

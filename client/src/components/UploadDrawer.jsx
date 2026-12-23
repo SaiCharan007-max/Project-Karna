@@ -1,17 +1,11 @@
-import { formatBytes } from "../lib/formatters.js";
+import {
+  PHASE_LABEL,
+  formatBytes,
+  formatTransferUnitLabel,
+  isActiveTransferPhase,
+  isBusyTransferPhase,
+} from "../lib/formatters.js";
 import { Icon } from "./Icons.jsx";
-
-const PHASE_LABEL = {
-  queued: "Queued",
-  hashing: "Hashing",
-  initializing: "Initializing",
-  uploading: "Uploading",
-  verifying: "Verifying chunks",
-  assembling: "Assembling",
-  paused: "Paused",
-  complete: "Completed",
-  error: "Failed",
-};
 
 export function UploadDrawer({
   transfers,
@@ -26,9 +20,7 @@ export function UploadDrawer({
 }) {
   if (transfers.length === 0) return null;
 
-  const activeCount = transfers.filter((t) =>
-    ["queued", "hashing", "initializing", "uploading", "verifying", "assembling"].includes(t.phase),
-  ).length;
+  const activeCount = transfers.filter((t) => isActiveTransferPhase(t.phase)).length;
   const totalBytes = transfers.reduce((sum, t) => sum + (t.fileSize || 0), 0);
   const verifiedBytes = transfers.reduce(
     (sum, t) => sum + (t.phase === "complete" ? t.fileSize || 0 : t.verifiedBytes || 0),
@@ -70,13 +62,7 @@ export function UploadDrawer({
       {isOpen && (
         <div className="upload-drawer-list">
           {transfers.map((item) => {
-            const busy = [
-              "hashing",
-              "initializing",
-              "uploading",
-              "verifying",
-              "assembling",
-            ].includes(item.phase);
+            const busy = isBusyTransferPhase(item.phase);
             const verifiedPct = item.phase === "complete" ? 100 : item.verifiedPercent || 0;
             const acceptedPct = item.phase === "complete" ? 100 : item.acceptedPercent || 0;
 
@@ -90,7 +76,8 @@ export function UploadDrawer({
                       {item.totalChunks > 0 && item.phase !== "complete" && (
                         <>
                           {" "}
-                          · {item.uploadedChunks?.length || 0}/{item.totalChunks} chunks
+                          · {item.uploadedChunks?.length || 0}/{item.totalChunks}{" "}
+                          {formatTransferUnitLabel(item)}
                         </>
                       )}
                     </span>

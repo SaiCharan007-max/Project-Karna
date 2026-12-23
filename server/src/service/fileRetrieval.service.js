@@ -6,9 +6,7 @@ import * as s3UploadsService from "./s3Uploads.service.js";
 import defaultS3Adapter from "../storage/s3StorageAdapter.js";
 import AppError from "../utils/AppError.js";
 import { storagePath } from "../utils/storage.utils.js";
-
-const UUID_PATTERN =
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { assertValidUuid, validateFileName } from "../utils/validation.js";
 
 const ALLOWED_SORT_BY = new Set(["name", "size", "date"]);
 const ALLOWED_SORT_ORDER = new Set(["asc", "desc"]);
@@ -24,11 +22,7 @@ const ALLOWED_STATUS_FILTERS = new Set([
     "aborted",
 ]);
 
-const assertValidId = (fileId) => {
-    if (typeof fileId !== "string" || !UUID_PATTERN.test(fileId)) {
-        throw new AppError("Invalid file ID", 400);
-    }
-};
+const assertValidId = (fileId) => assertValidUuid(fileId, "file ID");
 
 const isInsideDirectory = (targetPath, rootDir) => {
     const resolvedRoot = path.resolve(rootDir);
@@ -180,20 +174,10 @@ export const getFileById = async (fileId, ownerId = null) => {
 export const renameFile = async (fileId, name, ownerId = null) => {
     assertValidId(fileId);
 
-    if (typeof name !== "string") {
-        throw new AppError("A valid filename is required", 400);
-    }
-
-    const trimmed = name.trim();
-    if (
-        !trimmed ||
-        trimmed.length > 255 ||
-        trimmed === "." ||
-        trimmed === ".." ||
-        /[\\/\0]/.test(trimmed)
-    ) {
-        throw new AppError("Filename cannot be empty or contain slashes", 400);
-    }
+    const trimmed = validateFileName(name, {
+        nonStringMessage: "A valid filename is required",
+        invalidMessage: "Filename cannot be empty or contain slashes",
+    });
 
     const existing = await fileRetrievalRepo.getFileById(fileId, ownerId);
     if (!existing) {

@@ -84,30 +84,16 @@ In **Supabase Dashboard → Authentication → URL Configuration**:
 
 ---
 
-## 4. Database Setup & Migrations
+## 4. Database Setup
 
-Use [server/scripts/runSql.js](../server/scripts/runSql.js) to apply SQL files against the database configured in `server/.env`.
-
-### Option A — Fresh Database
-Applies the full schema including `uploads`, `upload_chunks`, `chunk_upload_attempts`, constraints, `owner_id`, and indexes:
+Use [server/scripts/runSql.js](../server/scripts/runSql.js) to apply the unified schema (`uploads`, `upload_chunks`, `chunk_upload_attempts`, ownership/S3 columns, constraints, and indexes) against the database configured in `server/.env`:
 
 ```bash
 cd server
 node scripts/runSql.js src/database/schema.sql
 ```
 
-### Option B — Existing Pre-Auth Database
-Run incremental migrations in order (all migrations are idempotent):
-
-```bash
-cd server
-node scripts/runSql.js src/database/migrations/001_chunk_upload_integrity.sql
-node scripts/runSql.js src/database/migrations/002_chunk_verification_attempts.sql
-node scripts/runSql.js src/database/migrations/003_upload_owner_id.sql
-```
-
-### Legacy Row Handling
-`003_upload_owner_id.sql` adds `owner_id UUID` as nullable without modifying existing rows. Existing records with `owner_id IS NULL` remain preserved in PostgreSQL and are inaccessible (`404`) through authenticated API endpoints rather than being assigned to arbitrary users.
+`uploads.owner_id` is nullable so pre-authentication legacy records remain preserved in PostgreSQL and are inaccessible (`404`) through authenticated API endpoints rather than being assigned to arbitrary users.
 
 ---
 

@@ -128,11 +128,11 @@ sequenceDiagram
 
 ## Database Design
 
-Defined in [server/src/database/schema.sql](server/src/database/schema.sql) and incremental migrations under [server/src/database/migrations/](server/src/database/migrations):
+Defined in [server/src/database/schema.sql](server/src/database/schema.sql):
 
 | Table | Purpose | Key Constraints & Indexes |
 | --- | --- | --- |
-| `uploads` | Master upload & file metadata (`normal` when `chunk_size`/`total_chunks` are `NULL`; `resumable` when both are non-null) | `idempotency_key` `UNIQUE`, `owner_id UUID`, `assembly_token UUID`, status `CHECK`, layout `CHECK`, indexes on `(status, updated_at)` and `(owner_id, created_at DESC)` |
+| `uploads` | Master upload & file metadata (`normal`, `local` chunked, and `s3` multipart) | `idempotency_key` `UNIQUE`, `owner_id UUID`, `assembly_token UUID`, status/provider/layout/S3 `CHECK` constraints, indexes on `(status, updated_at)`, `(owner_id, created_at DESC)`, and S3 keys/statuses |
 | `upload_chunks` | Verified immutable chunks (`status = 'uploaded'`) ready for assembly | `FOREIGN KEY (upload_id)` `ON DELETE CASCADE`, `UNIQUE (upload_id, chunk_number)` |
 | `chunk_upload_attempts` | Active `'streaming'` or `'pending_verification'` chunk attempts with claim fencing & retry counter | `FOREIGN KEY (upload_id)` `ON DELETE CASCADE`, `UNIQUE (upload_id, chunk_number)`, `claim_token`, `lease_expires_at`, `verification_attempts >= 0` |
 
@@ -184,7 +184,7 @@ Project-Karna/
 │   │   ├── config/                 # db.js, bullmq.js, supabase.js
 │   │   ├── constants/              # chunkSize.js (64 MiB), chunkVerificationJobs.js
 │   │   ├── controllers/            # files, chunks, fileRetrieval
-│   │   ├── database/               # schema.sql + migrations/001..003
+│   │   ├── database/               # Unified PostgreSQL schema.sql
 │   │   ├── middleware/             # auth.middleware.js, errorHandler.js
 │   │   ├── queues/                 # chunkVerification.queue.js, fileUploadRecovery.queue.js
 │   │   ├── repositories/           # PostgreSQL queries & transactions
@@ -211,12 +211,10 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for complete step-by-step instruc
 2. Configure environment variables (see [server/.env.example](server/.env.example)):
    - `server/.env`: `PORT`, `NODE_ENV`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `REDIS_URL`, `FRONTEND_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`
    - `client/.env`: `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, optional `VITE_API_URL`
-3. Install dependencies and apply database schema/migrations:
+3. Install dependencies and apply database schema:
    ```bash
    cd server && npm install
    node scripts/runSql.js src/database/schema.sql
-   # Or on an existing database:
-   # node scripts/runSql.js src/database/migrations/003_upload_owner_id.sql
    ```
 4. Start backend and frontend dev servers in separate terminals:
    ```bash

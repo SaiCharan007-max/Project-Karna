@@ -135,80 +135,119 @@ async function apiJson(path, options = {}) {
   return payload;
 }
 
-function sendAuthenticatedXhr({ method, path, headers, body, onUploadProgress, signal, abortMessage, networkMessage, acceptStatus }) {
+function runXhr({
+  method,
+  url,
+  headers = {},
+  body,
+  onUploadProgress,
+  signal,
+  abortMessage,
+  networkMessage,
+  onLoad,
+}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new DOMException(abortMessage, "AbortError"));
       return;
     }
 
-    let abortedBeforeOpen = false;
-    const onPreAbort = () => {
-      abortedBeforeOpen = true;
+    const request = new XMLHttpRequest();
+    request.open(method, url);
+    for (const [key, value] of Object.entries(headers)) {
+      request.setRequestHeader(key, value);
+    }
+
+    const onAbort = () => request.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        onUploadProgress?.(event.loaded, event.total);
+      }
     };
-    signal?.addEventListener("abort", onPreAbort, { once: true });
 
-    getAuthHeaders(headers)
-      .then((resolvedHeaders) => {
-        signal?.removeEventListener("abort", onPreAbort);
-        if (abortedBeforeOpen || signal?.aborted) {
-          reject(new DOMException(abortMessage, "AbortError"));
-          return;
-        }
+    request.onabort = () => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(new DOMException(abortMessage, "AbortError"));
+    };
 
-        const request = new XMLHttpRequest();
-        request.open(method, `${apiBase}${path}`);
-        for (const [key, value] of Object.entries(resolvedHeaders)) {
-          request.setRequestHeader(key, value);
-        }
+    request.onerror = () => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(new ApiError(networkMessage, 0));
+    };
 
-        const onAbort = () => request.abort();
-        signal?.addEventListener("abort", onAbort, { once: true });
-
-        request.upload.onprogress = (event) => {
-          if (event.lengthComputable) {
-            onUploadProgress?.(event.loaded, event.total);
-          }
-        };
-
-        request.onabort = () => {
-          signal?.removeEventListener("abort", onAbort);
-          reject(new DOMException(abortMessage, "AbortError"));
-        };
-
-        request.onerror = () => {
-          signal?.removeEventListener("abort", onAbort);
-          reject(new ApiError(networkMessage, 0));
-        };
-
-        request.onload = async () => {
-          signal?.removeEventListener("abort", onAbort);
-          let payload = {};
-          try {
-            payload = JSON.parse(request.responseText);
-          } catch {
-            // ignore non-JSON body
-          }
-          if (acceptStatus(request.status)) {
-            resolve(payload);
-            return;
-          }
-          await notifyIfUnauthorized(request.status);
-          reject(
-            new ApiError(
-              formatHttpErrorMessage(request.status, payload, networkMessage),
-              request.status,
-              payload,
-            ),
-          );
-        };
-
-        request.send(body);
-      })
-      .catch((error) => {
-        signal?.removeEventListener("abort", onPreAbort);
+    request.onload = async () => {
+      signal?.removeEventListener("abort", onAbort);
+      try {
+        resolve(await onLoad(request));
+      } catch (error) {
         reject(error);
-      });
+      }
+    };
+
+    request.send(body);
+  });
+}
+
+async function sendAuthenticatedXhr({
+  method,
+  path,
+  headers,
+  body,
+  onUploadProgress,
+  signal,
+  abortMessage,
+  networkMessage,
+  acceptStatus,
+}) {
+  if (signal?.aborted) {
+    throw new DOMException(abortMessage, "AbortError");
+  }
+
+  let abortedBeforeOpen = false;
+  const onPreAbort = () => {
+    abortedBeforeOpen = true;
+  };
+  signal?.addEventListener("abort", onPreAbort, { once: true });
+
+  let resolvedHeaders;
+  try {
+    resolvedHeaders = await getAuthHeaders(headers);
+  } finally {
+    signal?.removeEventListener("abort", onPreAbort);
+  }
+
+  if (abortedBeforeOpen || signal?.aborted) {
+    throw new DOMException(abortMessage, "AbortError");
+  }
+
+  return runXhr({
+    method,
+    url: `${apiBase}${path}`,
+    headers: resolvedHeaders,
+    body,
+    onUploadProgress,
+    signal,
+    abortMessage,
+    networkMessage,
+    onLoad: async (request) => {
+      let payload = {};
+      try {
+        payload = JSON.parse(request.responseText);
+      } catch {
+        // ignore non-JSON body
+      }
+      if (acceptStatus(request.status)) {
+        return payload;
+      }
+      await notifyIfUnauthorized(request.status);
+      throw new ApiError(
+        formatHttpErrorMessage(request.status, payload, networkMessage),
+        request.status,
+        payload,
+      );
+    },
   });
 }
 
@@ -393,58 +432,31 @@ export function uploadPartToPresignedUrl({
   onStreamProgress,
   signal,
 }) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException("Part upload aborted", "AbortError"));
-      return;
-    }
-
-    const request = new XMLHttpRequest();
-    request.open("PUT", url);
-
-    const onAbort = () => request.abort();
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    request.upload.onprogress = (event) => {
-      if (event.lengthComputable) {
-        onStreamProgress?.(event.loaded, event.total);
-      }
-    };
-
-    request.onabort = () => {
-      signal?.removeEventListener("abort", onAbort);
-      reject(new DOMException("Part upload aborted", "AbortError"));
-    };
-
-    request.onerror = () => {
-      signal?.removeEventListener("abort", onAbort);
-      reject(new ApiError(`Network error uploading part ${partNumber}`, 0));
-    };
-
-    request.onload = () => {
-      signal?.removeEventListener("abort", onAbort);
+  return runXhr({
+    method: "PUT",
+    url,
+    body: partBlob,
+    onUploadProgress: onStreamProgress,
+    signal,
+    abortMessage: "Part upload aborted",
+    networkMessage: `Network error uploading part ${partNumber}`,
+    onLoad: (request) => {
       if (request.status >= 200 && request.status < 300) {
         const eTag =
           request.getResponseHeader("ETag") ||
           request.getResponseHeader("etag") ||
           null;
-        resolve({ partNumber, eTag });
-        return;
+        return { partNumber, eTag };
       }
 
       const body = request.responseText || "";
       const classified = classifyS3PutError(request.status, body, partNumber);
-
-      reject(
-        new ApiError(classified.errorMessage, request.status, {
-          isExpiredUrl: classified.isExpiredUrl,
-          errorCode: classified.errorCode,
-          rawBody: body,
-        }),
-      );
-    };
-
-    request.send(partBlob);
+      throw new ApiError(classified.errorMessage, request.status, {
+        isExpiredUrl: classified.isExpiredUrl,
+        errorCode: classified.errorCode,
+        rawBody: body,
+      });
+    },
   });
 }
 
@@ -480,10 +492,6 @@ export function completeResumableUpload(uploadId, { signal } = {}) {
     signal,
     fallbackError: "Failed to complete upload",
   });
-}
-
-export function getFileContentUrl(fileId, { inline = false } = {}) {
-  return `${apiBase}/files/${encodeURIComponent(fileId)}${inline ? "?inline=1" : ""}`;
 }
 
 /**
@@ -538,6 +546,19 @@ export async function fetchFileBlobUrl(
   const response = await fetchFileForDownload(fileId, { inline, storageProvider, signal });
   const blob = await response.blob();
   return URL.createObjectURL(blob);
+}
+
+/**
+ * Resolve an inline preview URL for either S3 (short-lived presigned URL) or local
+ * storage (authenticated blob URL), returning a `revoke()` cleanup callback.
+ */
+export async function resolvePreviewUrl(file, { signal } = {}) {
+  if (file?.storageProvider === "s3") {
+    const { url } = await getFileDownloadUrl(file.id, { inline: true, signal });
+    return { url, revoke: () => {} };
+  }
+  const url = await fetchFileBlobUrl(file.id, { inline: true, signal });
+  return { url, revoke: () => URL.revokeObjectURL(url) };
 }
 
 export function listFiles({

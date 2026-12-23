@@ -1,18 +1,14 @@
 import { useRef, useState } from "react";
-import { STATUS_META, formatBytes, formatDate } from "../lib/formatters.js";
+import {
+  PHASE_LABEL,
+  STATUS_META,
+  formatBytes,
+  formatDate,
+  formatTransferUnitLabel,
+  isActiveTransferPhase,
+  isBusyTransferPhase,
+} from "../lib/formatters.js";
 import { Icon } from "./Icons.jsx";
-
-const PHASE_LABEL = {
-  queued: "Queued",
-  hashing: "Hashing",
-  initializing: "Initializing",
-  uploading: "Uploading",
-  verifying: "Verifying chunks",
-  assembling: "Assembling",
-  paused: "Paused",
-  complete: "Completed",
-  error: "Failed",
-};
 
 export function UploadsPage({
   transfers,
@@ -33,9 +29,7 @@ export function UploadsPage({
   const [zoneDragging, setZoneDragging] = useState(false);
 
   const nonCompletedServerUploads = serverFiles.filter((f) => f.status !== "completed");
-  const activeCount = transfers.filter((t) =>
-    ["queued", "hashing", "initializing", "uploading", "verifying", "assembling"].includes(t.phase),
-  ).length;
+  const activeCount = transfers.filter((t) => isActiveTransferPhase(t.phase)).length;
   const completedCount = transfers.filter((t) => t.phase === "complete").length;
 
   return (
@@ -148,13 +142,7 @@ export function UploadsPage({
         ) : (
           <div className="queue-list">
             {transfers.map((item) => {
-              const busy = [
-                "hashing",
-                "initializing",
-                "uploading",
-                "verifying",
-                "assembling",
-              ].includes(item.phase);
+              const busy = isBusyTransferPhase(item.phase);
               const verifiedPct = item.phase === "complete" ? 100 : item.verifiedPercent || 0;
               const acceptedPct = item.phase === "complete" ? 100 : item.acceptedPercent || 0;
 
@@ -169,7 +157,7 @@ export function UploadsPage({
                           <>
                             {" "}
                             · {item.uploadedChunks?.length || 0}/{item.totalChunks}{" "}
-                            {item.storageProvider === "s3" ? "parts uploaded" : "chunks verified"}
+                            {formatTransferUnitLabel(item)}
                           </>
                         )}
                       </span>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchFileBlobUrl, getFileDownloadUrl } from "../api/uploadsApi.js";
+import { resolvePreviewUrl } from "../api/uploadsApi.js";
 import {
   STATUS_META,
   formatBytes,
@@ -21,23 +21,16 @@ function FileThumb({ file }) {
       return undefined;
     }
 
-    let objectUrl = "";
+    let revokePreview = () => {};
     const controller = new AbortController();
 
-    if (file.storageProvider === "s3") {
-      getFileDownloadUrl(file.id, { inline: true, signal: controller.signal })
-        .then(({ url }) => setThumbUrl(url))
-        .catch(() => {
-          if (!controller.signal.aborted) {
-            setThumbUrl("");
-          }
-        });
-      return () => controller.abort();
-    }
-
-    fetchFileBlobUrl(file.id, { inline: true, signal: controller.signal })
-      .then((url) => {
-        objectUrl = url;
+    resolvePreviewUrl(file, { signal: controller.signal })
+      .then(({ url, revoke }) => {
+        if (controller.signal.aborted) {
+          revoke();
+          return;
+        }
+        revokePreview = revoke;
         setThumbUrl(url);
       })
       .catch(() => {
@@ -48,9 +41,7 @@ function FileThumb({ file }) {
 
     return () => {
       controller.abort();
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl);
-      }
+      revokePreview();
     };
   }, [file.id, file.storageProvider, isCompletedImage]);
 

@@ -54,3 +54,37 @@ export const STATUS_META = {
   aborted: { label: "Aborted", tone: "neutral" },
   storage_missing: { label: "Missing file", tone: "warning" },
 };
+
+export const PHASE_LABEL = {
+  queued: "Queued",
+  hashing: "Hashing",
+  initializing: "Initializing",
+  uploading: "Uploading",
+  verifying: "Verifying chunks",
+  assembling: "Assembling",
+  paused: "Paused",
+  complete: "Completed",
+  error: "Failed",
+};
+
+export const ACTIVE_TRANSFER_PHASES = new Set([
+  "queued",
+  "hashing",
+  "initializing",
+  "uploading",
+  "verifying",
+  "assembling",
+]);
+
+export const BUSY_TRANSFER_PHASES = new Set([
+  "hashing",
+  "initializing",
+  "uploading",
+  "verifying",
+  "assembling",
+]);
+
+export const isActiveTransferPhase = (phase) => ACTIVE_TRANSFER_PHASES.has(phase);
+export const isBusyTransferPhase = (phase) => BUSY_TRANSFER_PHASES.has(phase);
+export const formatTransferUnitLabel = (item) =>
+  item?.storageProvider === "s3" ? "parts uploaded" : "chunks verified";

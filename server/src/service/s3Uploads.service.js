@@ -8,15 +8,22 @@ import defaultS3Adapter, {
     isNoSuchUploadError,
 } from "../storage/s3StorageAdapter.js";
 import AppError from "../utils/AppError.js";
+import {
+    assertValidUuid,
+    buildContentDisposition,
+    isValidSha256,
+    isValidUuid,
+    validateFileName,
+} from "../utils/validation.js";
 
+export { assertValidUuid, buildContentDisposition, validateFileName };
+
+// Lazy import avoids opening a BullMQ Redis handle in unit tests that mock queues.
 const defaultEnqueueS3Verification = async (payload) => {
     const { enqueueS3Verification } = await import("../queues/chunkVerification.queue.js");
     return enqueueS3Verification(payload);
 };
 
-const UUID_PATTERN =
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SHA256_PATTERN = /^[a-f0-9]{64}$/i;
 const MIME_PATTERN =
     /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}(?:\s*;\s*[^;\r\n]+)*$/i;
 
@@ -54,29 +61,6 @@ export const isPermanentS3InitError = (error) => {
     return typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429;
 };
 
-export const assertValidUuid = (value, label = "ID") => {
-    if (typeof value !== "string" || !UUID_PATTERN.test(value)) {
-        throw new AppError(`Invalid ${label}`, 400);
-    }
-};
-
-export const validateFileName = (fileName) => {
-    if (typeof fileName !== "string") {
-        throw new AppError("fileName is required", 400);
-    }
-    const trimmed = fileName.trim();
-    if (
-        !trimmed ||
-        trimmed.length > 255 ||
-        trimmed === "." ||
-        trimmed === ".." ||
-        /[\\/\0]/.test(trimmed)
-    ) {
-        throw new AppError("Invalid fileName", 400);
-    }
-    return trimmed;
-};
-
 export const validateMimeType = (mimeType) => {
     if (mimeType === null || mimeType === undefined || mimeType === "") {
         return "application/octet-stream";
@@ -101,15 +85,6 @@ export const getExpectedPartSize = (partNumber, expectedSize, chunkSize, totalPa
     return expectedSize - (totalParts - 1) * chunkSize;
 };
 
-export const buildContentDisposition = (dispositionType, filename) => {
-    const safeFallback = filename.replace(/["\\\r\n]/g, "_");
-    const encoded = encodeURIComponent(filename).replace(
-        /['()*]/g,
-        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
-    );
-    return `${dispositionType}; filename="${safeFallback}"; filename*=UTF-8''${encoded}`;
-};
-
 const toS3SessionDto = (row) => ({
     uploadId: row.id,
     status: row.status,
@@ -120,55 +95,222 @@ const toS3SessionDto = (row) => ({
     partNumberBase: 1,
 });
 
+const toReadyResult = (row) => ({
+    ready: true,
+    uploadId: row.id,
+    status: row.status,
+    uploadStatus: row.upload_status,
+    storageProvider: "s3",
+});
+
+const toAbortResult = (row) => ({
+    aborted: true,
+    uploadId: row.id,
+    status: row.status,
+    uploadStatus: row.upload_status,
+    storageProvider: "s3",
+});
+
+const validateInitRequest = (idempotencyKey, metadata, ownerId, config) => {
+    if (!isValidUuid(idempotencyKey)) {
+        throw new AppError("A valid UUID Idempotency-Key header is required", 400);
+    }
+    if (!isValidUuid(ownerId)) {
+        throw new AppError("Authenticated user ID is required", 401);
+    }
+
+    const {
+        fileName: rawFileName,
+        mimeType: rawMimeType = null,
+        expectedSize,
+        expectedHash,
+    } = metadata ?? {};
+
+    const fileName = validateFileName(rawFileName);
+    const mimeType = validateMimeType(rawMimeType);
+
+    if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
+        throw new AppError("expectedSize must be a positive integer", 400);
+    }
+    if (expectedSize > config.maxFileSizeBytes || expectedSize > S3_MAX_OBJECT_BYTES) {
+        throw new AppError(
+            `File size exceeds maximum allowed limit of ${config.maxFileSizeBytes} bytes`,
+            413,
+        );
+    }
+    if (!isValidSha256(expectedHash)) {
+        throw new AppError("expectedHash must be a SHA-256 hex string", 400);
+    }
+
+    const chunkSize = config.chunkSize;
+    const totalParts = Math.ceil(expectedSize / chunkSize);
+    if (totalParts < 1 || totalParts > config.s3.maxParts) {
+        throw new AppError(
+            `File requires ${totalParts} parts, exceeding S3 limit of ${config.s3.maxParts}`,
+            400,
+        );
+    }
+
+    return {
+        fileName,
+        mimeType,
+        expectedSize,
+        expectedHash: expectedHash.toLowerCase(),
+        extension: path.extname(fileName).toLowerCase().slice(0, 20),
+        chunkSize,
+        totalParts,
+    };
+};
+
+const validatePartNumbersBatch = (partNumbers, maxBatchSize, totalParts) => {
+    if (!Array.isArray(partNumbers) || partNumbers.length === 0) {
+        throw new AppError("partNumbers must be a non-empty array", 400);
+    }
+    if (partNumbers.length > maxBatchSize) {
+        throw new AppError(
+            `Requested part batch exceeds maximum of ${maxBatchSize} parts`,
+            400,
+        );
+    }
+
+    const deduped = [];
+    const seen = new Set();
+    for (const rawNum of partNumbers) {
+        if (!Number.isInteger(rawNum) || rawNum < 1) {
+            throw new AppError("partNumbers must contain positive integers (1-based)", 400);
+        }
+        if (rawNum > totalParts) {
+            throw new AppError(
+                `Part number ${rawNum} exceeds totalParts (${totalParts})`,
+                400,
+            );
+        }
+        if (!seen.has(rawNum)) {
+            seen.add(rawNum);
+            deduped.push(rawNum);
+        }
+    }
+    return deduped;
+};
+
+const partitionS3Parts = (s3Parts, { expectedSize, chunkSize, totalParts }) => {
+    const byNumber = new Map();
+    for (const part of s3Parts) {
+        byNumber.set(part.partNumber, part);
+    }
+
+    const validByPart = new Map();
+    const orderedValidParts = [];
+    const missingParts = [];
+    const invalidParts = [];
+    let summedSize = 0;
+
+    for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+        const part = byNumber.get(partNumber);
+        if (!part) {
+            missingParts.push(partNumber);
+            continue;
+        }
+        const expectedPartBytes = getExpectedPartSize(
+            partNumber,
+            expectedSize,
+            chunkSize,
+            totalParts,
+        );
+        if (typeof part.eTag !== "string" || part.eTag.length === 0 || part.size !== expectedPartBytes) {
+            invalidParts.push(partNumber);
+            continue;
+        }
+        validByPart.set(partNumber, part);
+        orderedValidParts.push(part);
+        summedSize += part.size;
+    }
+
+    return {
+        validByPart,
+        orderedValidParts,
+        missingParts,
+        invalidParts,
+        summedSize,
+    };
+};
+
 export const createS3UploadsService = ({
     repo = defaultRepo,
     s3Adapter = defaultS3Adapter,
     getConfig = getStorageConfig,
     enqueueVerification = defaultEnqueueS3Verification,
 } = {}) => {
+    const loadOwnedS3Upload = async (
+        uploadId,
+        ownerId,
+        {
+            idLabel = "upload ID",
+            notFoundMessage = "Upload not found",
+            nonS3Message = "Upload is not an S3 multipart upload",
+        } = {},
+    ) => {
+        assertValidUuid(uploadId, idLabel);
+        assertValidUuid(ownerId, "user ID");
+
+        const upload = await repo.getS3UploadById(uploadId, ownerId);
+        if (!upload) {
+            throw new AppError(notFoundMessage, 404);
+        }
+        if (upload.storage_provider !== "s3") {
+            throw new AppError(nonS3Message, 409);
+        }
+        return upload;
+    };
+
+    const cleanupOrphanedS3Init = async (uploadRow, s3UploadId, latestRow) => {
+        try {
+            await s3Adapter.abortMultipartUpload({
+                bucket: uploadRow.bucket,
+                key: uploadRow.storage_key,
+                uploadId: s3UploadId,
+            });
+        } catch {
+            // If a concurrent abort won before UploadId persisted, record UploadId for recovery cleanup.
+            if (latestRow?.upload_status === "ABORTED" && !latestRow.s3_upload_id) {
+                await repo.setAbortedS3UploadIdIfMissing(uploadRow.id, s3UploadId).catch(() => {});
+            }b
+        }
+    };
+
+    const verifyCompletedObjectOnNoSuchUpload = async (upload, expectedSize) => {
+        const head = await s3Adapter.headObject({
+            bucket: upload.bucket,
+            key: upload.storage_key,
+        });
+        return head.exists && head.contentLength === expectedSize;
+    };
+
+    const finishPendingVerification = async (uploadId, ownerId, expectedSize) => {
+        const updated = await repo.markCompletingPendingVerification(uploadId, expectedSize);
+        if (updated) {
+            await enqueueVerification({ uploadId });
+            return toReadyResult(updated);
+        }
+
+        const latest = await repo.getS3UploadById(uploadId, ownerId);
+        if (
+            latest &&
+            (latest.upload_status === "PENDING_VERIFICATION" ||
+                latest.upload_status === "AVAILABLE")
+        ) {
+            if (latest.upload_status === "PENDING_VERIFICATION") {
+                await enqueueVerification({ uploadId: latest.id });
+            }
+            return toReadyResult(latest);
+        }
+
+        throw new AppError("Failed updating upload state after S3 completion", 500);
+    };
+
     const initializeS3Upload = async (idempotencyKey, metadata, ownerId) => {
-        if (typeof idempotencyKey !== "string" || !UUID_PATTERN.test(idempotencyKey)) {
-            throw new AppError("A valid UUID Idempotency-Key header is required", 400);
-        }
-        if (typeof ownerId !== "string" || !UUID_PATTERN.test(ownerId)) {
-            throw new AppError("Authenticated user ID is required", 401);
-        }
-
         const config = getConfig();
-        const {
-            fileName: rawFileName,
-            mimeType: rawMimeType = null,
-            expectedSize,
-            expectedHash,
-        } = metadata ?? {};
-
-        const fileName = validateFileName(rawFileName);
-        const mimeType = validateMimeType(rawMimeType);
-
-        if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
-            throw new AppError("expectedSize must be a positive integer", 400);
-        }
-        if (expectedSize > config.maxFileSizeBytes || expectedSize > S3_MAX_OBJECT_BYTES) {
-            throw new AppError(
-                `File size exceeds maximum allowed limit of ${config.maxFileSizeBytes} bytes`,
-                413,
-            );
-        }
-        if (typeof expectedHash !== "string" || !SHA256_PATTERN.test(expectedHash)) {
-            throw new AppError("expectedHash must be a SHA-256 hex string", 400);
-        }
-
-        const normalizedHash = expectedHash.toLowerCase();
-        const extension = path.extname(fileName).toLowerCase().slice(0, 20);
-        const chunkSize = config.chunkSize;
-        const totalParts = Math.ceil(expectedSize / chunkSize);
-
-        if (totalParts < 1 || totalParts > config.s3.maxParts) {
-            throw new AppError(
-                `File requires ${totalParts} parts, exceeding S3 limit of ${config.s3.maxParts}`,
-                400,
-            );
-        }
+        const params = validateInitRequest(idempotencyKey, metadata, ownerId, config);
 
         let uploadRow = null;
         let created = false;
@@ -183,15 +325,14 @@ export const createS3UploadsService = ({
                 const isSameUpload =
                     existing.owner_id === ownerId &&
                     existing.storage_provider === "s3" &&
-                    existing.original_name === fileName &&
-                    (existing.mime_type || "application/octet-stream") === mimeType &&
-                    Number(existing.expected_size) === expectedSize &&
-                    existing.expected_hash === normalizedHash;
+                    existing.original_name === params.fileName &&
+                    (existing.mime_type || "application/octet-stream") === params.mimeType &&
+                    Number(existing.expected_size) === params.expectedSize &&
+                    existing.expected_hash === params.expectedHash;
 
                 if (!isSameUpload) {
                     throw new AppError("Idempotency-Key was already used for a different upload", 409);
                 }
-
                 if (existing.upload_status === "ABORTED" || existing.upload_status === "FAILED") {
                     throw new AppError("Upload session has already terminated; start a new upload", 409);
                 }
@@ -200,28 +341,20 @@ export const createS3UploadsService = ({
                 needsS3Create = existing.upload_status === "INITIATING" && !existing.s3_upload_id;
             } else {
                 const usedAndReserved = await repo.getUserQuotaUsageBytes(client, ownerId);
-                if (usedAndReserved + expectedSize > config.userQuotaBytes) {
+                if (usedAndReserved + params.expectedSize > config.userQuotaBytes) {
                     throw new AppError("Storage quota exceeded", 413);
                 }
 
                 const fileId = crypto.randomUUID();
                 const attemptId = crypto.randomUUID();
-                const storageKey = buildS3ObjectKey({ ownerId, fileId, attemptId });
-
                 uploadRow = await repo.createInitiatingS3Upload(client, {
                     id: fileId,
                     ownerId,
-                    fileName,
-                    mimeType,
-                    extension,
-                    expectedSize,
-                    expectedHash: normalizedHash,
+                    ...params,
                     idempotencyKey,
                     bucket: config.s3.bucket,
-                    storageKey,
+                    storageKey: buildS3ObjectKey({ ownerId, fileId, attemptId }),
                     attemptId,
-                    chunkSize,
-                    totalParts,
                 });
 
                 if (!uploadRow) {
@@ -238,10 +371,7 @@ export const createS3UploadsService = ({
         }
 
         if (!needsS3Create) {
-            return {
-                created: false,
-                session: toS3SessionDto(uploadRow),
-            };
+            return { created: false, session: toS3SessionDto(uploadRow) };
         }
 
         let s3Init;
@@ -263,76 +393,32 @@ export const createS3UploadsService = ({
         try {
             updatedRow = await repo.markS3UploadUploading(uploadRow.id, s3Init.uploadId);
         } catch (dbError) {
-            // Re-read PostgreSQL state before aborting S3: if markS3UploadUploading actually
-            // committed before a connection drop, do not abort the active S3 session.
+            // Re-read PostgreSQL before aborting S3 in case markS3UploadUploading committed prior to a drop.
             const current = await repo.getS3UploadById(uploadRow.id, ownerId).catch(() => null);
-            if (
-                current &&
-                current.upload_status === "UPLOADING" &&
-                current.s3_upload_id === s3Init.uploadId
-            ) {
-                return {
-                    created,
-                    session: toS3SessionDto(current),
-                };
+            if (current?.upload_status === "UPLOADING" && current.s3_upload_id === s3Init.uploadId) {
+                return { created, session: toS3SessionDto(current) };
             }
-
-            try {
-                await s3Adapter.abortMultipartUpload({
-                    bucket: uploadRow.bucket,
-                    key: uploadRow.storage_key,
-                    uploadId: s3Init.uploadId,
-                });
-            } catch {
-                if (current?.upload_status === "ABORTED" && !current.s3_upload_id) {
-                    await repo
-                        .setAbortedS3UploadIdIfMissing(uploadRow.id, s3Init.uploadId)
-                        .catch(() => {});
-                }
-            }
+            await cleanupOrphanedS3Init(uploadRow, s3Init.uploadId, current);
             throw dbError;
         }
-
+ 
         if (!updatedRow) {
-            // Another request either transitioned INITIATING -> UPLOADING or aborted the upload.
             const winner = await repo.getS3UploadById(uploadRow.id, ownerId);
             if (winner?.s3_upload_id !== s3Init.uploadId) {
-                try {
-                    await s3Adapter.abortMultipartUpload({
-                        bucket: uploadRow.bucket,
-                        key: uploadRow.storage_key,
-                        uploadId: s3Init.uploadId,
-                    });
-                } catch {
-                    if (winner?.upload_status === "ABORTED" && !winner.s3_upload_id) {
-                        await repo
-                            .setAbortedS3UploadIdIfMissing(uploadRow.id, s3Init.uploadId)
-                            .catch(() => {});
-                    }
-                }
+                await cleanupOrphanedS3Init(uploadRow, s3Init.uploadId, winner);
             }
-
             if (!winner || winner.upload_status === "ABORTED" || winner.upload_status === "FAILED") {
                 throw new AppError("Upload initialization was cancelled or failed", 409);
             }
-            return {
-                created: false,
-                session: toS3SessionDto(winner),
-            };
+            return { created: false, session: toS3SessionDto(winner) };
         }
 
-        return {
-            created,
-            session: toS3SessionDto(updatedRow),
-        };
+        return { created, session: toS3SessionDto(updatedRow) };
     };
 
     const getPartPresignedUrls = async (uploadId, partNumbers, ownerId) => {
-        assertValidUuid(uploadId, "upload ID");
-        assertValidUuid(ownerId, "user ID");
-
         const config = getConfig();
-
+        // Validate cheap array shape early before querying DB, then validate range against totalParts.
         if (!Array.isArray(partNumbers) || partNumbers.length === 0) {
             throw new AppError("partNumbers must be a non-empty array", 400);
         }
@@ -343,47 +429,22 @@ export const createS3UploadsService = ({
             );
         }
 
-        const dedupedParts = [];
-        const seen = new Set();
-        for (const rawNum of partNumbers) {
-            if (!Number.isInteger(rawNum) || rawNum < 1) {
-                throw new AppError("partNumbers must contain positive integers (1-based)", 400);
-            }
-            if (!seen.has(rawNum)) {
-                seen.add(rawNum);
-                dedupedParts.push(rawNum);
-            }
-        }
-
-        const upload = await repo.getS3UploadById(uploadId, ownerId);
-        if (!upload) {
-            throw new AppError("Upload not found", 404);
-        }
-        if (upload.storage_provider !== "s3") {
-            throw new AppError("Upload is not an S3 multipart upload", 409);
-        }
+        const upload = await loadOwnedS3Upload(uploadId, ownerId);
         if (upload.upload_status === "ABORTED" || upload.upload_status === "FAILED") {
             throw new AppError(`Upload is ${upload.upload_status}`, 410);
         }
         if (upload.upload_status !== "UPLOADING" || !upload.s3_upload_id) {
-            throw new AppError(
-                `Upload cannot issue part URLs in state ${upload.upload_status}`,
-                409,
-            );
+            throw new AppError(`Upload cannot issue part URLs in state ${upload.upload_status}`, 409);
         }
 
         const totalParts = Number(upload.total_parts);
         const expectedSize = Number(upload.expected_size);
         const chunkSize = Number(upload.chunk_size);
-
-        for (const partNumber of dedupedParts) {
-            if (partNumber > totalParts) {
-                throw new AppError(
-                    `Part number ${partNumber} exceeds totalParts (${totalParts})`,
-                    400,
-                );
-            }
-        }
+        const dedupedParts = validatePartNumbersBatch(
+            partNumbers,
+            config.s3.maxPartUrlBatchSize,
+            totalParts,
+        );
 
         let s3Parts;
         try {
@@ -399,23 +460,11 @@ export const createS3UploadsService = ({
             throw error;
         }
 
-        const validUploadedByPart = new Map();
-        for (const part of s3Parts) {
-            const expectedPartBytes = getExpectedPartSize(
-                part.partNumber,
-                expectedSize,
-                chunkSize,
-                totalParts,
-            );
-            if (part.eTag && part.size === expectedPartBytes) {
-                validUploadedByPart.set(part.partNumber, part);
-            }
-        }
-
+        const { validByPart } = partitionS3Parts(s3Parts, { expectedSize, chunkSize, totalParts });
         const alreadyUploadedParts = [];
         const missingParts = [];
         for (const partNumber of dedupedParts) {
-            if (validUploadedByPart.has(partNumber)) {
+            if (validByPart.has(partNumber)) {
                 alreadyUploadedParts.push(partNumber);
             } else {
                 missingParts.push(partNumber);
@@ -424,25 +473,17 @@ export const createS3UploadsService = ({
 
         const expiresIn = config.s3.uploadPartUrlTtlSeconds;
         const urls = await Promise.all(
-            missingParts.map(async (partNumber) => {
-                const url = await s3Adapter.getUploadPartPresignedUrl({
+            missingParts.map(async (partNumber) => ({
+                partNumber,
+                url: await s3Adapter.getUploadPartPresignedUrl({
                     bucket: upload.bucket,
                     key: upload.storage_key,
                     uploadId: upload.s3_upload_id,
                     partNumber,
                     expiresIn,
-                });
-                return {
-                    partNumber,
-                    url,
-                    expectedSize: getExpectedPartSize(
-                        partNumber,
-                        expectedSize,
-                        chunkSize,
-                        totalParts,
-                    ),
-                };
-            }),
+                }),
+                expectedSize: getExpectedPartSize(partNumber, expectedSize, chunkSize, totalParts),
+            })),
         );
 
         return {
@@ -458,17 +499,7 @@ export const createS3UploadsService = ({
     };
 
     const getS3UploadStatus = async (uploadId, ownerId) => {
-        assertValidUuid(uploadId, "upload ID");
-        assertValidUuid(ownerId, "user ID");
-
-        const upload = await repo.getS3UploadById(uploadId, ownerId);
-        if (!upload) {
-            throw new AppError("Upload not found", 404);
-        }
-        if (upload.storage_provider !== "s3") {
-            throw new AppError("Upload is not an S3 multipart upload", 409);
-        }
-
+        const upload = await loadOwnedS3Upload(uploadId, ownerId);
         const totalParts = Number(upload.total_parts);
         const expectedSize = Number(upload.expected_size);
         const chunkSize = Number(upload.chunk_size);
@@ -491,30 +522,21 @@ export const createS3UploadsService = ({
             }
         }
 
-        const uploadedSet = new Set();
-        for (const part of parts) {
-            const expectedPartBytes = getExpectedPartSize(
-                part.partNumber,
-                expectedSize,
-                chunkSize,
-                totalParts,
+        const isAllDone =
+            upload.upload_status === "AVAILABLE" || upload.upload_status === "PENDING_VERIFICATION";
+        let uploadedParts;
+        let missingParts;
+
+        if (isAllDone) {
+            uploadedParts = Array.from({ length: totalParts }, (_, i) => i + 1);
+            missingParts = [];
+        } else {
+            const { orderedValidParts, missingParts: missing, invalidParts } = partitionS3Parts(
+                parts,
+                { expectedSize, chunkSize, totalParts },
             );
-            if (part.eTag && part.size === expectedPartBytes) {
-                uploadedSet.add(part.partNumber);
-            }
-        }
-
-        const uploadedPartNumbers =
-            upload.upload_status === "AVAILABLE" || upload.upload_status === "PENDING_VERIFICATION"
-                ? Array.from({ length: totalParts }, (_, i) => i + 1)
-                : Array.from(uploadedSet).sort((a, b) => a - b);
-
-        const uploadedLookup = new Set(uploadedPartNumbers);
-        const missingPartNumbers = [];
-        for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
-            if (!uploadedLookup.has(partNumber)) {
-                missingPartNumbers.push(partNumber);
-            }
+            uploadedParts = orderedValidParts.map((part) => part.partNumber);
+            missingParts = [...missing, ...invalidParts].sort((a, b) => a - b);
         }
 
         return {
@@ -525,8 +547,8 @@ export const createS3UploadsService = ({
             chunkSize,
             totalParts,
             partNumberBase: 1,
-            uploadedParts: uploadedPartNumbers,
-            missingParts: missingPartNumbers,
+            uploadedParts,
+            missingParts,
             parts,
         };
     };
@@ -538,10 +560,7 @@ export const createS3UploadsService = ({
         });
 
         if (head.exists && head.contentLength === Number(upload.expected_size)) {
-            const pending = await repo.markCompletingPendingVerification(
-                upload.id,
-                head.contentLength,
-            );
+            const pending = await repo.markCompletingPendingVerification(upload.id, head.contentLength);
             if (pending) {
                 await enqueueVerification({ uploadId: upload.id });
             }
@@ -577,43 +596,19 @@ export const createS3UploadsService = ({
     };
 
     const completeS3Upload = async (uploadId, ownerId) => {
-        assertValidUuid(uploadId, "upload ID");
-        assertValidUuid(ownerId, "user ID");
-
         const config = getConfig();
-        let existing = await repo.getS3UploadById(uploadId, ownerId);
-        if (!existing) {
-            throw new AppError("Upload not found", 404);
-        }
-        if (existing.storage_provider !== "s3") {
-            throw new AppError("Upload is not an S3 multipart upload", 409);
-        }
+        let existing = await loadOwnedS3Upload(uploadId, ownerId);
 
         if (existing.upload_status === "AVAILABLE") {
-            return {
-                ready: true,
-                uploadId: existing.id,
-                status: existing.status,
-                uploadStatus: existing.upload_status,
-                storageProvider: "s3",
-            };
+            return toReadyResult(existing);
         }
-
         if (existing.upload_status === "PENDING_VERIFICATION") {
             await enqueueVerification({ uploadId: existing.id });
-            return {
-                ready: true,
-                uploadId: existing.id,
-                status: existing.status,
-                uploadStatus: existing.upload_status,
-                storageProvider: "s3",
-            };
+            return toReadyResult(existing);
         }
-
         if (existing.upload_status === "ABORTED" || existing.upload_status === "FAILED") {
             throw new AppError(`Upload is ${existing.upload_status}`, 410);
         }
-
         if (existing.upload_status === "INITIATING") {
             throw new AppError("Upload is still initializing", 409);
         }
@@ -627,13 +622,7 @@ export const createS3UploadsService = ({
             existing = await repo.getS3UploadById(uploadId, ownerId);
             if (!existing) throw new AppError("Upload not found", 404);
             if (existing.upload_status === "PENDING_VERIFICATION") {
-                return {
-                    ready: true,
-                    uploadId: existing.id,
-                    status: existing.status,
-                    uploadStatus: existing.upload_status,
-                    storageProvider: "s3",
-                };
+                return toReadyResult(existing);
             }
             if (existing.upload_status !== "UPLOADING") {
                 throw new AppError(`Upload reconciliation transitioned to ${outcome.action}`, 409);
@@ -645,13 +634,7 @@ export const createS3UploadsService = ({
             const latest = await repo.getS3UploadById(uploadId, ownerId);
             if (!latest) throw new AppError("Upload not found", 404);
             if (latest.upload_status === "AVAILABLE" || latest.upload_status === "PENDING_VERIFICATION") {
-                return {
-                    ready: true,
-                    uploadId: latest.id,
-                    status: latest.status,
-                    uploadStatus: latest.upload_status,
-                    storageProvider: "s3",
-                };
+                return toReadyResult(latest);
             }
             if (latest.upload_status === "ABORTED" || latest.upload_status === "FAILED") {
                 throw new AppError(`Upload is ${latest.upload_status}`, 410);
@@ -673,66 +656,19 @@ export const createS3UploadsService = ({
                     uploadId: locked.s3_upload_id,
                 });
             } catch (error) {
-                if (isNoSuchUploadError(error)) {
-                    const head = await s3Adapter.headObject({
-                        bucket: locked.bucket,
-                        key: locked.storage_key,
-                    });
-                    if (head.exists && head.contentLength === expectedSize) {
-                        s3Completed = true;
-                        await repo.markCompletingPendingVerification(locked.id, expectedSize);
-                        await enqueueVerification({ uploadId: locked.id });
-                        return {
-                            ready: true,
-                            uploadId: locked.id,
-                            status: "assembling",
-                            uploadStatus: "PENDING_VERIFICATION",
-                            storageProvider: "s3",
-                        };
-                    }
+                if (isNoSuchUploadError(error) && (await verifyCompletedObjectOnNoSuchUpload(locked, expectedSize))) {
+                    s3Completed = true;
+                    return finishPendingVerification(locked.id, ownerId, expectedSize);
                 }
                 throw error;
             }
 
-            const byNumber = new Map();
-            for (const part of s3Parts) {
-                byNumber.set(part.partNumber, part);
-            }
+            const { orderedValidParts, missingParts, invalidParts, summedSize } = partitionS3Parts(
+                s3Parts,
+                { expectedSize, chunkSize, totalParts },
+            );
 
-            const missingParts = [];
-            const invalidParts = [];
-            const orderedValidParts = [];
-            let summedSize = 0;
-
-            for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
-                const part = byNumber.get(partNumber);
-                if (!part) {
-                    missingParts.push(partNumber);
-                    continue;
-                }
-                const expectedPartBytes = getExpectedPartSize(
-                    partNumber,
-                    expectedSize,
-                    chunkSize,
-                    totalParts,
-                );
-                if (
-                    typeof part.eTag !== "string" ||
-                    part.eTag.length === 0 ||
-                    part.size !== expectedPartBytes
-                ) {
-                    invalidParts.push(partNumber);
-                    continue;
-                }
-                summedSize += part.size;
-                orderedValidParts.push(part);
-            }
-
-            if (
-                missingParts.length > 0 ||
-                invalidParts.length > 0 ||
-                summedSize !== expectedSize
-            ) {
+            if (missingParts.length > 0 || invalidParts.length > 0 || summedSize !== expectedSize) {
                 await repo.revertCompletingToUploading(locked.id);
                 return {
                     ready: false,
@@ -755,52 +691,14 @@ export const createS3UploadsService = ({
                 });
                 s3Completed = true;
             } catch (error) {
-                if (isNoSuchUploadError(error)) {
-                    const head = await s3Adapter.headObject({
-                        bucket: locked.bucket,
-                        key: locked.storage_key,
-                    });
-                    if (head.exists && head.contentLength === expectedSize) {
-                        s3Completed = true;
-                    } else {
-                        throw error;
-                    }
+                if (isNoSuchUploadError(error) && (await verifyCompletedObjectOnNoSuchUpload(locked, expectedSize))) {
+                    s3Completed = true;
                 } else {
                     throw error;
                 }
             }
 
-            let updated = await repo.markCompletingPendingVerification(locked.id, summedSize);
-            if (!updated) {
-                const latest = await repo.getS3UploadById(locked.id, ownerId);
-                if (
-                    latest &&
-                    (latest.upload_status === "PENDING_VERIFICATION" ||
-                        latest.upload_status === "AVAILABLE")
-                ) {
-                    if (latest.upload_status === "PENDING_VERIFICATION") {
-                        await enqueueVerification({ uploadId: latest.id });
-                    }
-                    return {
-                        ready: true,
-                        uploadId: latest.id,
-                        status: latest.status,
-                        uploadStatus: latest.upload_status,
-                        storageProvider: "s3",
-                    };
-                }
-                throw new AppError("Failed updating upload state after S3 completion", 500);
-            }
-
-            await enqueueVerification({ uploadId: locked.id });
-
-            return {
-                ready: true,
-                uploadId: locked.id,
-                status: updated.status,
-                uploadStatus: updated.upload_status,
-                storageProvider: "s3",
-            };
+            return finishPendingVerification(locked.id, ownerId, summedSize);
         } catch (error) {
             if (!s3Completed) {
                 await repo.revertCompletingToUploading(locked.id).catch(() => {});
@@ -823,38 +721,16 @@ export const createS3UploadsService = ({
             if (locked.storage_provider !== "s3") {
                 throw new AppError("Upload is not an S3 multipart upload", 409);
             }
-
-            if (locked.upload_status === "ABORTED") {
+            if (locked.upload_status === "ABORTED" || locked.upload_status === "FAILED") {
                 await repo.commitTransaction(client);
-                return {
-                    aborted: true,
-                    uploadId: locked.id,
-                    status: locked.status,
-                    uploadStatus: locked.upload_status,
-                    storageProvider: "s3",
-                };
+                return toAbortResult(locked);
             }
-
-            if (locked.upload_status === "FAILED") {
-                await repo.commitTransaction(client);
-                return {
-                    aborted: true,
-                    uploadId: locked.id,
-                    status: locked.status,
-                    uploadStatus: locked.upload_status,
-                    storageProvider: "s3",
-                };
-            }
-
             if (
                 locked.upload_status === "AVAILABLE" ||
                 locked.upload_status === "COMPLETING" ||
                 locked.upload_status === "PENDING_VERIFICATION"
             ) {
-                throw new AppError(
-                    `Cannot abort upload in ${locked.upload_status} state`,
-                    409,
-                );
+                throw new AppError(`Cannot abort upload in ${locked.upload_status} state`, 409);
             }
 
             abortedRow = await repo.abortS3UploadInDb(client, uploadId, ownerId);
@@ -881,26 +757,16 @@ export const createS3UploadsService = ({
             }
         }
 
-        return {
-            aborted: true,
-            uploadId: abortedRow.id,
-            status: abortedRow.status,
-            uploadStatus: abortedRow.upload_status,
-            storageProvider: "s3",
-        };
+        return toAbortResult(abortedRow);
     };
 
     const getS3DownloadUrl = async (fileId, ownerId, { inline = false } = {}) => {
-        assertValidUuid(fileId, "file ID");
-        assertValidUuid(ownerId, "user ID");
+        const fileData = await loadOwnedS3Upload(fileId, ownerId, {
+            idLabel: "file ID",
+            notFoundMessage: "File not found",
+            nonS3Message: "File is not stored in S3",
+        });
 
-        const fileData = await repo.getS3UploadById(fileId, ownerId);
-        if (!fileData) {
-            throw new AppError("File not found", 404);
-        }
-        if (fileData.storage_provider !== "s3") {
-            throw new AppError("File is not stored in S3", 409);
-        }
         if (
             fileData.upload_status === "INITIATING" ||
             fileData.upload_status === "UPLOADING" ||
@@ -921,7 +787,6 @@ export const createS3UploadsService = ({
 
         const config = getConfig();
         const expiresIn = config.s3.downloadUrlTtlSeconds;
-        const dispositionType = inline ? "inline" : "attachment";
         const mimeType = fileData.mime_type || "application/octet-stream";
 
         const url = await s3Adapter.getDownloadPresignedUrl({
@@ -929,7 +794,7 @@ export const createS3UploadsService = ({
             key: fileData.storage_key,
             expiresIn,
             responseContentDisposition: buildContentDisposition(
-                dispositionType,
+                inline ? "inline" : "attachment",
                 fileData.original_name,
             ),
             responseContentType: mimeType,

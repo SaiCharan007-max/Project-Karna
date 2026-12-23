@@ -12,65 +12,13 @@ KARNA supports both **local filesystem storage** (`STORAGE_PROVIDER=local`, defa
 
 ---
 
-## Database Migration
+## Database Schema
 
-Apply migration `004_s3_multipart_uploads.sql` (idempotent):
+Apply the unified schema ([server/src/database/schema.sql](../server/src/database/schema.sql), which includes all local and S3 multipart columns, constraints, and indexes):
 
 ```bash
 cd server
-node scripts/runSql.js src/database/migrations/004_s3_multipart_uploads.sql
-```
-
-### Rollback Procedure (Manual Only)
-
-Migration `004` adds `storage_provider = 's3'` rows whose `total_chunks` is `NULL` (with non-null `chunk_size`) and adds `'aborted'` to `uploads_status_check`. Before dropping `004` columns and restoring `001` constraints, abort/delete any S3 multipart uploads and objects in S3, then clean up incompatible rows in PostgreSQL inside a transaction:
-
-```sql
-BEGIN;
-
--- 1. Verify which S3 or aborted rows exist before cleanup:
-SELECT id, owner_id, bucket, storage_key, s3_upload_id, status, upload_status
-FROM uploads
-WHERE storage_provider = 's3' OR status = 'aborted';
-
--- 2. After aborting/deleting those S3 uploads/objects in AWS S3, remove incompatible rows:
-DELETE FROM uploads
-WHERE storage_provider = 's3' OR status = 'aborted';
-
--- 3. Drop 004 indexes, constraints, and columns, and restore 001 checks:
-DROP INDEX IF EXISTS uploads_s3_bucket_storage_key_uidx;
-DROP INDEX IF EXISTS uploads_s3_status_updated_at_idx;
-DROP INDEX IF EXISTS uploads_owner_provider_status_idx;
-
-ALTER TABLE uploads
-    DROP CONSTRAINT IF EXISTS uploads_s3_metadata_check,
-    DROP CONSTRAINT IF EXISTS uploads_upload_status_check,
-    DROP CONSTRAINT IF EXISTS uploads_storage_provider_check,
-    DROP CONSTRAINT IF EXISTS uploads_verification_attempts_check,
-    DROP CONSTRAINT IF EXISTS uploads_chunk_layout_check,
-    DROP CONSTRAINT IF EXISTS uploads_status_check;
-
-ALTER TABLE uploads
-    DROP COLUMN IF EXISTS storage_provider,
-    DROP COLUMN IF EXISTS bucket,
-    DROP COLUMN IF EXISTS storage_key,
-    DROP COLUMN IF EXISTS s3_upload_id,
-    DROP COLUMN IF EXISTS total_parts,
-    DROP COLUMN IF EXISTS upload_status,
-    DROP COLUMN IF EXISTS attempt_id,
-    DROP COLUMN IF EXISTS verification_attempts,
-    DROP COLUMN IF EXISTS verified_at,
-    DROP COLUMN IF EXISTS aborted_at;
-
-ALTER TABLE uploads ADD CONSTRAINT uploads_status_check CHECK (
-    status IN ('initiated', 'in_progress', 'assembling', 'completed', 'failed', 'storage_missing')
-);
-ALTER TABLE uploads ADD CONSTRAINT uploads_chunk_layout_check CHECK (
-    (chunk_size IS NULL) = (total_chunks IS NULL)
-    AND (chunk_size IS NULL OR (chunk_size > 0 AND total_chunks > 0))
-);
-
-COMMIT;
+node scripts/runSql.js src/database/schema.sql
 ```
 
 ---

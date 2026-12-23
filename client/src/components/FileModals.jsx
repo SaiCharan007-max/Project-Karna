@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import {
-  fetchFileBlobUrl,
   fetchFileForDownload,
-  getFileDownloadUrl,
   getFileMetadata,
+  resolvePreviewUrl,
 } from "../api/uploadsApi.js";
 import {
   STATUS_META,
@@ -78,36 +77,30 @@ export function FilePreviewModal({ file, onClose, onDownload, onInspect }) {
       return undefined;
     }
 
-    let objectUrl = "";
+    let revokePreview = () => {};
     const controller = new AbortController();
 
-    if (file.storageProvider === "s3") {
-      getFileDownloadUrl(file.id, { inline: true, signal: controller.signal })
-        .then(({ url }) => setMediaUrl(url))
-        .catch((err) => {
-          if (err.name !== "AbortError") {
-            setMediaError(err.message || "Unable to load preview from S3.");
-          }
-        });
-      return () => controller.abort();
-    }
-
-    fetchFileBlobUrl(file.id, { inline: true, signal: controller.signal })
-      .then((url) => {
-        objectUrl = url;
+    resolvePreviewUrl(file, { signal: controller.signal })
+      .then(({ url, revoke }) => {
+        if (controller.signal.aborted) {
+          revoke();
+          return;
+        }
+        revokePreview = revoke;
         setMediaUrl(url);
       })
       .catch((err) => {
         if (err.name !== "AbortError") {
-          setMediaError(err.message || "Unable to load preview from storage.");
+          setMediaError(
+            err.message ||
+              `Unable to load preview from ${file.storageProvider === "s3" ? "S3" : "storage"}.`,
+          );
         }
       });
 
     return () => {
       controller.abort();
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl);
-      }
+      revokePreview();
     };
   }, [file, isMediaKind]);
 
