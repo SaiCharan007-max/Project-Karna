@@ -17,16 +17,25 @@ export function OverviewPage({
   const completedFiles = files.filter((f) => f.status === "completed").slice(0, 5);
   const recentUploads = files.slice(0, 6);
   const attentionCount = (storageUsage?.failedUploads || 0) + (storageUsage?.missingFiles || 0);
+  const displayName = userEmail ? userEmail.split("@")[0] : "there";
+  const liveTransfersCount = transfers.filter((t) =>
+    ["queued", "hashing", "initializing", "uploading", "verifying", "assembling"].includes(
+      t.phase,
+    ),
+  ).length;
 
   return (
     <div className="page-stack">
       <section className="welcome-card">
         <div className="welcome-copy">
-          <span className="title-eyebrow">Workspace Overview</span>
-          <h2>Welcome back, {userEmail}</h2>
+          <div className="welcome-badge">
+            <Icon name="shield" size={12} />
+            <span>Encrypted · SHA-256 Verified</span>
+          </div>
+          <h2>Welcome back, {displayName}</h2>
           <p>
-            Upload files directly or stream large files in 64 MiB verified chunks with PostgreSQL
-            state tracking and SHA-256 integrity checks.
+            Signed in as <strong>{userEmail}</strong>. Stream large files in 64 MiB verified parts
+            with resilient pause, resume, and server-side SHA-256 integrity checks.
           </p>
         </div>
         <div className="welcome-actions">
@@ -52,7 +61,12 @@ export function OverviewPage({
 
       <section className="stats-grid" aria-label="Account storage metrics">
         <article className="stat-card">
-          <span className="stat-label">Storage Used</span>
+          <div className="stat-card-top">
+            <span className="stat-label">Storage Used</span>
+            <span className="stat-icon tone-accent" aria-hidden="true">
+              <Icon name="database" size={14} />
+            </span>
+          </div>
           <strong className="stat-value tabular-num">
             {formatBytes(storageUsage?.usedBytes || 0)}
           </strong>
@@ -60,27 +74,41 @@ export function OverviewPage({
         </article>
 
         <article className="stat-card">
-          <span className="stat-label">Total Stored Files</span>
+          <div className="stat-card-top">
+            <span className="stat-label">Total Stored Files</span>
+            <span className="stat-icon tone-success" aria-hidden="true">
+              <Icon name="check" size={14} />
+            </span>
+          </div>
           <strong className="stat-value tabular-num">{storageUsage?.completedFiles || 0}</strong>
           <span className="stat-meta">Completed &amp; SHA-256 verified</span>
         </article>
 
         <article className="stat-card">
-          <span className="stat-label">Active Uploads</span>
+          <div className="stat-card-top">
+            <span className="stat-label">Active Uploads</span>
+            <span className="stat-icon tone-info" aria-hidden="true">
+              <Icon name="activity" size={14} />
+            </span>
+          </div>
           <strong className="stat-value tabular-num">{storageUsage?.activeUploads || 0}</strong>
           <span className="stat-meta">
-            {transfers.filter((t) =>
-              ["queued", "hashing", "initializing", "uploading", "verifying", "assembling"].includes(
-                t.phase,
-              ),
-            ).length > 0
-              ? "Live browser transfer running"
-              : "In-progress or assembling on server"}
+            {liveTransfersCount > 0
+              ? `${liveTransfersCount} live browser transfer${liveTransfersCount === 1 ? "" : "s"}`
+              : "In-progress or verifying on server"}
           </span>
         </article>
 
         <article className="stat-card">
-          <span className="stat-label">Needs Attention</span>
+          <div className="stat-card-top">
+            <span className="stat-label">Needs Attention</span>
+            <span
+              className={`stat-icon ${attentionCount > 0 ? "tone-warning" : "tone-neutral"}`}
+              aria-hidden="true"
+            >
+              <Icon name="shield" size={14} />
+            </span>
+          </div>
           <strong className="stat-value tabular-num">{attentionCount}</strong>
           <span className="stat-meta">
             {storageUsage?.failedUploads || 0} failed · {storageUsage?.missingFiles || 0} missing

@@ -332,6 +332,11 @@ export function AuthScreen() {
             </button>
           )}
         </div>
+
+        <div className="auth-trust-bar">
+          <Icon name="shield" size={13} />
+          <span>64 MiB Multipart · Whole-File SHA-256 Verified</span>
+        </div>
       </div>
     </div>
   );

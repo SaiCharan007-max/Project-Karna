@@ -112,10 +112,24 @@ export function Sidebar({
           <div className="storage-card" aria-label="Storage usage">
             <div className="storage-header">
               <Icon name="database" size={14} />
-              <span>Storage Used</span>
+              <span>Vault Capacity</span>
             </div>
             <div className="storage-value">{formatBytes(storageUsage?.usedBytes || 0)}</div>
-            <div className="storage-rule" aria-hidden="true" />
+            <div className="storage-meter" aria-hidden="true">
+              <div
+                className="storage-meter-fill"
+                style={{
+                  width: `${
+                    storageUsage?.usedBytes > 0
+                      ? Math.max(
+                          6,
+                          Math.min(100, Math.round((storageUsage.usedBytes / (25 * 1024 ** 3)) * 100)),
+                        )
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
             <p className="storage-meta">
               <span>
                 {completedFiles} {completedFiles === 1 ? "verified file" : "verified files"}

@@ -93,8 +93,10 @@ export function UploadsPage({
             }
           }}
         >
-          <div className="empty-icon">
-            <Icon name="upload" size={24} />
+          <div className="dropzone-halo">
+            <div className="empty-icon">
+              <Icon name="upload" size={24} />
+            </div>
           </div>
           <h4>Drop files here to upload</h4>
           <p>
