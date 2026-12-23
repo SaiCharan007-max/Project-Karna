@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useAuth } from "../context/AuthContext.jsx";
 import { formatDate } from "../lib/formatters.js";
 import { Icon } from "./Icons.jsx";
+import { ThemeToggle } from "./ThemeToggle.jsx";
 
 export function SettingsPage() {
   const { user, requestPasswordReset, updatePassword, signOut } = useAuth();
@@ -196,6 +197,16 @@ export function SettingsPage() {
             </button>
           </div>
         </form>
+      </section>
+
+      <section className="surface-card">
+        <header className="surface-card-header">
+          <div>
+            <h3>Appearance</h3>
+            <span>Choose between Warm Alabaster light mode and Obsidian dark mode</span>
+          </div>
+          <ThemeToggle variant="segmented" />
+        </header>
       </section>
 
       <section className="surface-card">

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icons.jsx";
+import { ThemeToggle } from "./ThemeToggle.jsx";
 
 export function TopBar({
   title,
@@ -67,6 +68,8 @@ export function TopBar({
             </span>
           </button>
         )}
+
+        <ThemeToggle />
 
         <button type="button" className="btn-secondary topbar-upload-action" onClick={onTriggerUpload}>
           <Icon name="plus" size={14} />

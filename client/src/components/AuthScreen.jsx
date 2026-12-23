@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import karnaLogo from "../assets/karna-logo.png";
 import { useAuth } from "../context/AuthContext.jsx";
 import { Icon } from "./Icons.jsx";
+import { ThemeToggle } from "./ThemeToggle.jsx";
 
 const MODE_COPY = {
   login: {
@@ -123,6 +124,9 @@ export function AuthScreen() {
   if (!isConfigured) {
     return (
       <div className="auth-shell">
+        <div className="auth-topbar">
+          <ThemeToggle />
+        </div>
         <div className="auth-card">
           <div className="auth-brand">
             <img src={karnaLogo} alt="Karna logo" className="brand-logo" />
@@ -222,6 +226,9 @@ export function AuthScreen() {
 
   return (
     <div className="auth-shell">
+      <div className="auth-topbar">
+        <ThemeToggle />
+      </div>
       <div className="auth-card">
         <div className="auth-brand">
           <img src={karnaLogo} alt="Karna logo" className="brand-logo" />

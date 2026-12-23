@@ -21,6 +21,7 @@ import { TopBar } from "./components/TopBar.jsx";
 import { UploadDrawer } from "./components/UploadDrawer.jsx";
 import { UploadsPage } from "./components/UploadsPage.jsx";
 import { AuthProvider, useAuth } from "./context/AuthContext.jsx";
+import { ThemeProvider } from "./context/ThemeContext.jsx";
 import { useUploadTransfers } from "./hooks/useUploadTransfers.js";
 
 const PAGE_TITLES = {
@@ -402,9 +403,11 @@ function AuthenticatedGate() {
 
 function App() {
   return (
-    <AuthProvider>
-      <AuthenticatedGate />
-    </AuthProvider>
+    <ThemeProvider>
+      <AuthProvider>
+        <AuthenticatedGate />
+      </AuthProvider>
+    </ThemeProvider>
   );
 }
 
